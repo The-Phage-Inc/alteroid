@@ -1,7 +1,14 @@
-import { assertNoNul, countCodePoints, hasNul } from '@alteroid/core';
-import type { LostSessionGrave, SessionTranscriptTail } from '@alteroid/core';
+import {
+  SKIP_PRECOMPACT_THRESHOLD_BYTES,
+  assertNoNul,
+  classifySessionEntry,
+  countCodePoints,
+  hasNul,
+  sessionEntryLineBytes,
+} from '@alteroid/core';
+import type { LostSessionGrave, ResumeSeedLoad, SessionTranscriptTail } from '@alteroid/core';
 import type { SessionKey, SessionStore, SessionStoreEntry } from '@anthropic-ai/claude-agent-sdk';
-import { and, asc, desc, eq, lt, ne, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, isNull, lt, lte, ne, or, gte, sql } from 'drizzle-orm';
 
 import type { Db } from './db.js';
 import { stripNulls, toNumber } from './db.js';
@@ -11,6 +18,10 @@ import { sessionEntries, sessions } from './schema.js';
 // 行数の上限を外さない: 1行の大きさが一定でないので、費用の天井になるため。
 const TAIL_SCAN_ROWS = 2_000;
 const TAIL_FIRST_BATCH_ROWS = 16;
+// 埋め直しの1文ごとの期限。束は小さい（行数で切る）ので、これを超えるのは器が詰まっているときだけ
+const BACKFILL_STATEMENT_TIMEOUT_MS = 10_000;
+// 埋め直しの1束の予算（entry の格納上の大きさ）。`pg_column_size` は圧縮後で実体より小さく見えるので、JS へ戻すと数倍になりうる前提で 8MB に絞った
+const BACKFILL_BATCH_BYTES = 8 * 1024 * 1024;
 
 function hasKeyNul(key: { projectKey: string; sessionId: string; subpath?: string }): boolean {
   return (
@@ -51,13 +62,19 @@ export class PgSessionStore implements SessionStore, SessionTranscriptTail {
 
     await this.#db.transaction(async (tx) => {
       for (const run of runs) {
-        const values = run.entries.map((entry) => ({
-          projectKey: key.projectKey,
-          sessionId: key.sessionId,
-          subpath,
-          uuid: run.idempotent ? (entry.uuid ?? null) : null,
-          entry: stripNulls(entry),
-        }));
+        const values = run.entries.map((entry) => {
+          // 分類とバイトは `stripNulls` を掛けた後の値で取る: 預かった行がそのまま runner へ戻るため
+          const stored = stripNulls(entry);
+          return {
+            projectKey: key.projectKey,
+            sessionId: key.sessionId,
+            subpath,
+            uuid: run.idempotent ? (entry.uuid ?? null) : null,
+            entry: stored,
+            kind: classifySessionEntry(stored),
+            lineBytes: sessionEntryLineBytes(stored),
+          };
+        });
         if (!run.idempotent) {
           await tx.insert(sessionEntries).values(values);
           continue;
@@ -101,6 +118,150 @@ export class PgSessionStore implements SessionStore, SessionTranscriptTail {
       .orderBy(asc(sessionEntries.seq));
     if (rows.length === 0) return null;
     return rows.map((row) => row.entry as SessionStoreEntry);
+  }
+
+  /**
+   * マネージャーの resume の材料。`load()` は SDK の契約（全件）なので変えず、こちらで減らす。判定は次の順:
+   * 1. 主の記録に未判定（`kind is null`）の行が1行でも在れば全件（埋め終わるまでは減らさない）
+   * 2. `line_bytes` の合計が閾値以下なら全件
+   * 3. `kind = 'boundary'` が無ければ全件
+   * 4. 最後の境目の `seq` から後と、それより前の `nonchain` を `seq` 順で返す
+   */
+  async loadForResume(key: LostSessionGrave): Promise<ResumeSeedLoad | null> {
+    if (hasKeyNul(key)) return null;
+    const main = { ...key, subpath: '' };
+    const base = this.#keyFilter(main);
+    const [stat] = await this.#db
+      .select({
+        unclassified: sql<number | string>`count(*) filter (where ${sessionEntries.kind} is null)`,
+        totalBytes: sql<number | string | null>`sum(${sessionEntries.lineBytes})`,
+      })
+      .from(sessionEntries)
+      .where(base);
+    const unclassified = toNumber(stat?.unclassified ?? 0);
+    const totalBytes = stat?.totalBytes == null ? undefined : toNumber(stat.totalBytes);
+    const all = async (reason: ResumeSeedLoad['reason']): Promise<ResumeSeedLoad | null> => {
+      const entries = await this.load(main);
+      if (entries === null) return null;
+      return {
+        entries,
+        reduced: false,
+        reason,
+        totalBytes: reason === 'unclassified-rows' ? undefined : totalBytes,
+        sentBytes: reason === 'unclassified-rows' ? undefined : totalBytes,
+      };
+    };
+    if (unclassified > 0) return all('unclassified-rows');
+    if (totalBytes === undefined || totalBytes <= SKIP_PRECOMPACT_THRESHOLD_BYTES) {
+      return all('under-threshold');
+    }
+    const [boundary] = await this.#db
+      .select({ seq: sql<number | string | null>`max(${sessionEntries.seq})` })
+      .from(sessionEntries)
+      .where(and(base, eq(sessionEntries.kind, 'boundary')));
+    if (boundary?.seq == null) return all('no-boundary');
+    const boundarySeq = toNumber(boundary.seq);
+    const rows = await this.#db
+      .select({ entry: sessionEntries.entry, lineBytes: sessionEntries.lineBytes })
+      .from(sessionEntries)
+      .where(
+        and(
+          base,
+          or(
+            gte(sessionEntries.seq, boundarySeq),
+            and(lt(sessionEntries.seq, boundarySeq), eq(sessionEntries.kind, 'nonchain')),
+          ),
+        ),
+      )
+      .orderBy(asc(sessionEntries.seq));
+    return {
+      entries: rows.map((row) => row.entry),
+      reduced: true,
+      reason: 'after-last-boundary',
+      totalBytes,
+      sentBytes: rows.reduce((sum, row) => sum + (row.lineBytes ?? 0), 0),
+    };
+  }
+
+  /**
+   * 未判定（`kind is null`）の行を `seq` の keyset で小さな束ずつ読み、分類とバイトを書き込む（既存の行の埋め直し。起動時の移行では埋めない）。
+   * 束の間はイベントループへ返す。1文ごとに `statement_timeout` を掛ける。`signal` が立てば打ち切る。
+   * 束の間に append された行は `kind` を持って入るので、拾わない。update は `kind is null` の行だけに掛ける（並行して埋めても二重にならない）。
+   */
+  async backfillKinds(
+    options: {
+      batchRows?: number;
+      /** 1束の entry の格納上の大きさの予算（`pg_column_size` の合計）。 */
+      batchBytes?: number;
+      statementTimeoutMs?: number;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<{ updated: number; batches: number; aborted: boolean }> {
+    const batchRows = options.batchRows ?? 200;
+    const batchBytes = options.batchBytes ?? BACKFILL_BATCH_BYTES;
+    const timeoutMs = options.statementTimeoutMs ?? BACKFILL_STATEMENT_TIMEOUT_MS;
+    let cursor = 0;
+    let updated = 0;
+    let batches = 0;
+    for (;;) {
+      if (options.signal?.aborted === true) return { updated, batches, aborted: true };
+      // 束を行数に加えて大きさでも締める（1行が数十 MB になりうる: #4485）。先に seq と格納の大きさだけを引き、予算に収まる所までの範囲を決めてから、その範囲の entry だけを読む。
+      // `pg_column_size` は圧縮後（TOAST 済み）の大きさで、JS へ戻した実体より小さく見積もる。予算（格納で 8MB）は、その伸びを見込んだ上で、デーモンのヒープに載せてよい量として決めた。
+      // 1行で予算を超える行は、その1行だけの束にする（先頭の1行は必ず入れる）。
+      const sizes = await withStatementTimeout(this.#db, timeoutMs, (tx) =>
+        tx
+          .select({
+            seq: sessionEntries.seq,
+            size: sql<number>`pg_column_size(${sessionEntries.entry})::int`,
+          })
+          .from(sessionEntries)
+          .where(and(gt(sessionEntries.seq, cursor), isNull(sessionEntries.kind)))
+          .orderBy(asc(sessionEntries.seq))
+          .limit(batchRows),
+      );
+      if (sizes.length === 0) return { updated, batches, aborted: false };
+      let taken = 0;
+      let spent = 0;
+      for (const row of sizes) {
+        if (taken > 0 && spent + row.size > batchBytes) break;
+        spent += row.size;
+        taken += 1;
+      }
+      const lastSeq = sizes[taken - 1]!.seq;
+      const rows = await withStatementTimeout(this.#db, timeoutMs, (tx) =>
+        tx
+          .select({ seq: sessionEntries.seq, entry: sessionEntries.entry })
+          .from(sessionEntries)
+          .where(
+            and(
+              gt(sessionEntries.seq, cursor),
+              lte(sessionEntries.seq, lastSeq),
+              isNull(sessionEntries.kind),
+            ),
+          )
+          .orderBy(asc(sessionEntries.seq)),
+      );
+      if (rows.length === 0) {
+        // 範囲の行が先に埋められた（並行）。進めて続ける
+        cursor = lastSeq;
+        continue;
+      }
+      const tuples = rows.map(
+        (row) =>
+          sql`(${row.seq}::bigint, ${classifySessionEntry(row.entry)}::text, ${sessionEntryLineBytes(row.entry)}::integer)`,
+      );
+      await withStatementTimeout(this.#db, timeoutMs, (tx) =>
+        tx.execute(
+          sql`update session_entries as t set kind = v.kind, line_bytes = v.line_bytes
+              from (values ${sql.join(tuples, sql`, `)}) as v(seq, kind, line_bytes)
+              where t.seq = v.seq and t.kind is null`,
+        ),
+      );
+      updated += rows.length;
+      batches += 1;
+      cursor = lastSeq;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
   }
 
   // `load()` を使わない: 全件を戻すので、巨大なセッションでは SDK が `load()` に掛けている 60 秒の予算に当たるため。

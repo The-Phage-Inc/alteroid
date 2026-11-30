@@ -207,6 +207,7 @@ import {
 import { outwardCommandsIn } from './outward-commands.js';
 import {
   chownTreeSync,
+  fingerprintSeedJsonl,
   parseTranscriptEntries,
   placePeersInCodexHome,
   placeResumeMaterialAsChild,
@@ -1773,7 +1774,8 @@ class Host implements RunnerHost {
       ...(this.#readPids === undefined
         ? {}
         : { pidsPressureFn: () => this.#pidsPressureReading() }),
-      stashArchive: (body: string) => this.#stashArchive(managerId, body),
+      stashArchive: (body: string, reseed?: { chars: number; md5: string }) =>
+        this.#stashArchive(managerId, body, reseed),
     });
     this.#generations.set(session, sessionGeneration);
     this.#sessions.set(managerId, session);
@@ -2028,7 +2030,14 @@ class Host implements RunnerHost {
       const body = this.#archiveStash.get(entry.managerId, entry.id);
       if (body === undefined) continue;
       // 元の id を載せる: デーモンが同じ id を参照で取り寄せ中・取り終えなら、本文を二重に置かないため（#4899）
-      this.#emit({ type: 'archive', managerId: entry.managerId, id: entry.id, body });
+      this.#emit({
+        type: 'archive',
+        managerId: entry.managerId,
+        id: entry.id,
+        body,
+        // 預けた時点の指紋を添える: 送り直しが先に着いても、置き直しの退避を diverged（誤報）にしないため
+        ...(entry.reseed === undefined ? {} : { reseed: entry.reseed }),
+      });
       this.deleteArchive(entry.managerId, entry.id);
       sent += 1;
     }
@@ -2090,8 +2099,12 @@ class Host implements RunnerHost {
   // いつも預けて参照を送る（#4485）: 2026-10-13T16:54Z、デーモンの名乗りを覚えていない回に 155MB の本文が SSE の1行で届き、
   // デーモンのループが 3.8 秒塞がった（ヒープ 1722/1759MB）。本文を載せる道を残すと、いつでも同じことが起きる。
   // そのため名乗りで切り替えず、名乗り自体も消した（#5701）
-  #stashArchive(managerId: string, body: string): { id: string; chars: number } {
-    return this.#archiveStash.put(managerId, body);
+  #stashArchive(
+    managerId: string,
+    body: string,
+    reseed?: { chars: number; md5: string },
+  ): { id: string; chars: number } {
+    return this.#archiveStash.put(managerId, body, reseed);
   }
 
   #attachmentInput(
@@ -2568,7 +2581,10 @@ interface RunnerSessionOptions {
   /** 器の pids と、器の上の担当の本数。渡されたときだけ、上限に近ければ道具の結果へ知らせを添える。 */
   pidsPressureFn?: () => Promise<PidsPressureReading | undefined>;
   /** 生ログの退避の本文を runner に預け、参照を返す（#4485）。 */
-  stashArchive: (body: string) => { id: string; chars: number };
+  stashArchive: (
+    body: string,
+    reseed?: { chars: number; md5: string },
+  ) => { id: string; chars: number };
   finishUnpushedWorkFn?: (options?: { signal?: AbortSignal }) => Promise<UnpushedWorkResult>;
 }
 
@@ -2662,7 +2678,10 @@ class RunnerSession {
   readonly #rescueMaxWorktrees: number | undefined;
   readonly #readCgroupEventCountersFn: () => Promise<CgroupEventCounters>;
   readonly #pidsPressureFn: (() => Promise<PidsPressureReading | undefined>) | undefined;
-  readonly #stashArchive: (body: string) => { id: string; chars: number };
+  readonly #stashArchive: (
+    body: string,
+    reseed?: { chars: number; md5: string },
+  ) => { id: string; chars: number };
   readonly #pidsPressureNotices = new PidsPressureNotices();
   readonly #staleUntrackedNotices = new StaleUntrackedNotices();
   readonly #peerApprovalNotices = new PeerApprovalNotices();
@@ -2769,6 +2788,8 @@ class RunnerSession {
   // 置き直しを1本ずつ流す: `applyFlagSettings` は一覧を丸ごと置き換えるので、追い越すと古い一覧が後から勝つため
   #sessionAllowRulesPush: Promise<unknown> = Promise.resolve();
   readonly #resumeState = new RunnerResumeState();
+  /** 主の resume の材料を自分で置いた回の jsonl 本文の指紋。退避の出来事に添える（`#shipArchive`）。 */
+  #seedFingerprint: { chars: number; md5: string } | undefined;
   #tokenFingerprint: string | undefined;
   readonly #nonWorkerTaskIds = new Set<string>();
   // `task_notification` に tool_use_id を載せない古い CLI のために、`task_started` で見た対応を覚える（#4996）
@@ -3869,6 +3890,8 @@ class RunnerSession {
               writer,
             );
             this.#noteSubagentPlacement(configDir, placed);
+            if (placed.seedFingerprint !== undefined)
+              this.#seedFingerprint = placed.seedFingerprint;
             return null;
           } catch (error) {
             this.#note(
@@ -3876,6 +3899,8 @@ class RunnerSession {
             );
           }
         }
+        // SDK が同じ形で書くかは確かめていない: 合わなければデーモンの照合で `diverged` に落ちるだけ
+        this.#seedFingerprint = fingerprintSeedJsonl(seed);
         return seed;
       },
     };
@@ -5922,8 +5947,14 @@ class RunnerSession {
     }
     if (result.body.length === 0) return;
     // 本文を SSE の1行で運ばない（#4485）: 数十 MB の行を受け取って解析する間、デーモンのループが塞がるため
-    const ref = this.#stashArchive(result.body);
-    this.#emit({ type: 'archive', managerId: this.#id, ref });
+    const ref = this.#stashArchive(result.body, this.#seedFingerprint);
+    // 材料を自分で置いた回だけ指紋を添える（`'present'` の回は持たない）
+    this.#emit({
+      type: 'archive',
+      managerId: this.#id,
+      ref,
+      ...(this.#seedFingerprint === undefined ? {} : { reseed: this.#seedFingerprint }),
+    });
   }
 
   // `withdrawn: true` を渡すのはここだけ: 直後の `query.close()` で答えが CLI に一度も届かないため（`answer()` は `close()` を伴わず届く）
