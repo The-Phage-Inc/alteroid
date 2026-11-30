@@ -222,6 +222,7 @@ import {
   vanishedRunnerBacklog,
 } from './manager-liveness.js';
 import { summaryOf, type SummaryContext } from './manager-summary.js';
+import { silentTurnOf, type ManagerSilentTurn } from './manager-silent-turn.js';
 import type { PendingToolUse } from './turn-end-probe.js';
 
 /**
@@ -338,6 +339,13 @@ export interface ManagerSummary {
    * `manager_send` は resume から入り直せることがある。
    */
   runnerVanished?: true;
+  /**
+   * 担当の手番（`running`、または背景処理の完了待ちで閉じた `done`）のまま、報告も進捗の出来事も
+   * `MANAGER_SILENT_TURN_MS`（60 分）以上無い（#6883）。止まり方（担当の固まり・器だけの消失・知らせの欠落・器の入れ替え）は問わない。
+   * 算出するだけで台帳には残さない。一覧と1件の読み（`list` / `get`）でだけ組み、起こした直後と起動時の引き取りの要約には載せない
+   * （どちらもそのとき動きを観測した直後で、立ちようがない）。判定は `silentTurnOf`。起こし直さない・止めない・受信箱へ知らせない。
+   */
+  silentTurn?: ManagerSilentTurn;
   /**
    * 「居る」と言える事実（台帳に `runnerId`、名簿に entry で `lost` でない、`#runnerSessions()`
    * の一覧に載っている）が揃ったときだけ立てる。推測で立てない。ここで runner を叩かない
@@ -1626,6 +1634,12 @@ class Pool implements ManagerPool {
   readonly #records = new Map<string, ManagerRecord>();
   /** **器の時計を直に読まない**（時計を渡せないと「猶予の中では奪わない」を確かめる試験が書けない）。 */
   readonly #now: () => number;
+  /**
+   * このプールが委譲の動きを観測し始めた時刻（#6883）。`ManagerRecord.lastEventAt` はプロセス内にしか無いので、
+   * これより前の動きは分からない。黙っている委譲の起点をこれより前へ倒さない（再起動の直後に一度に印を出さない）。
+   * 時計が読めなかったときは `undefined` で、黙っている委譲を判じない（印を作らない側へ倒す）。
+   */
+  readonly #observingSinceMs: number | undefined;
   /** 委譲の状態を結び付いた task へ写す（`#persist` が `readBefore`・`stampEndedAt`・`sync` を、`restore()` と見回りが `repairStranded` を呼ぶ）。 */
   readonly #taskLink: ManagerTaskLink;
   /** 構築時に一度だけ確定し、以後 `process.env` を読み直さない。 */
@@ -1877,6 +1891,7 @@ class Pool implements ManagerPool {
     this.#runners = runners;
     this.#codexAuth = codexAuth;
     this.#now = now ?? (() => Date.now());
+    this.#observingSinceMs = this.#tryNow();
     this.#taskLink = new ManagerTaskLink({
       stores: () => this.#stores,
       journal: (entry) => this.#journal(entry),
@@ -2441,6 +2456,7 @@ class Pool implements ManagerPool {
       activeTokenGeneration: this.#tokenIdentity?.()?.generation,
       tokenGenerationPoolWired: this.#tokenIdentity !== undefined,
       runnerListedAt: runnerListedAtOf(record.job, silent, this.#runnerSessions()),
+      silentTurnNowMs: undefined,
     });
     // `summaryOf` へは混ぜない: `cwdConfirmed` / `requestedCwd` は起こした回にしか意味が無く、
     // 引数を増やすと他の全呼び出し元が「該当なし」を渡す羽目になる。
@@ -3213,7 +3229,17 @@ class Pool implements ManagerPool {
       registeredRunnerIds: this.#registeredRunnerIds(),
       activeTokenGeneration: this.#tokenIdentity?.()?.generation,
       tokenGenerationPoolWired: this.#tokenIdentity !== undefined,
+      nowMs: this.#tryNow(),
     };
+  }
+
+  // 時計が投げても一覧と1件の読みを落とさない（`list()` は計器が投げても同じ結果を返す）: 黙っている委譲を判じないだけにする
+  #tryNow(): number | undefined {
+    try {
+      return this.#now();
+    } catch {
+      return undefined;
+    }
   }
 
   #summarize(record: ManagerRecord, context: SummaryContext): ManagerSummary {
@@ -3224,6 +3250,7 @@ class Pool implements ManagerPool {
       activeTokenGeneration: context.activeTokenGeneration,
       tokenGenerationPoolWired: context.tokenGenerationPoolWired,
       runnerListedAt: runnerListedAtOf(record.job, silent, runnerSessions),
+      silentTurnNowMs: context.nowMs,
     });
   }
 
@@ -3239,6 +3266,8 @@ class Pool implements ManagerPool {
       readonly activeTokenGeneration: number | undefined;
       readonly tokenGenerationPoolWired: boolean;
       readonly runnerListedAt: string | undefined;
+      /** 黙っている委譲を判じる時刻。`undefined` なら判じない（起こした直後・起動時の引き取りの口）。 */
+      readonly silentTurnNowMs: number | undefined;
     },
   ): ManagerSummary {
     const job = record.job;
@@ -3257,6 +3286,10 @@ class Pool implements ManagerPool {
       resetTimeSkewMatch: this.#resetTimeSkewMatches.get(job.id),
       // `record.job.usageStoppedAt` を直接渡さない: `ManagerSummary.usageStoppedAt` の doc のとおり門を通す。
       usageStoppedAt: this.#usageStopped.has(job.id) ? job.usageStoppedAt : undefined,
+      silentTurn:
+        view.silentTurnNowMs === undefined || this.#observingSinceMs === undefined
+          ? undefined
+          : silentTurnOf(record, view.silentTurnNowMs, this.#observingSinceMs),
     });
   }
 
@@ -4223,6 +4256,7 @@ class Pool implements ManagerPool {
       tokenGenerationPoolWired: this.#tokenIdentity !== undefined,
       // 引き取りの口は runner の一覧の観測を渡さない（`runnerListedAt` を立てない）
       runnerListedAt: undefined,
+      silentTurnNowMs: undefined,
     });
   }
 
