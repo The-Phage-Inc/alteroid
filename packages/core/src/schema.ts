@@ -387,6 +387,24 @@ export const contextUsageObservationSchema = z.object({
 
 export type ContextUsageObservation = z.infer<typeof contextUsageObservationSchema>;
 
+// マネージャー本体（メインループ）だけの、そのターンの消費。形は `turn_timing.tokens` に合わせる。作業者の分は混ざらない
+export const mainLoopTokensSchema = z.object({
+  input: z.number().int().nonnegative(),
+  output: z.number().int().nonnegative(),
+  cacheRead: z.number().int().nonnegative(),
+  cacheCreation: z.number().int().nonnegative(),
+});
+
+// peer の1ターンのモデル呼び出しの統計（`AgentRequestStats` の写し）。リクエストごとの配列は持たない: 記録を大きくしないため。
+// 読めなかった欄は置かない（0 を作ると「0 トークンだった」と読めるため）。`.optional()` は旧い行・旧い runner が欄を持たないため
+export const requestStatsSchema = z.object({
+  requests: z.number().int().nonnegative(),
+  maxInputTokens: z.number().int().nonnegative().optional(),
+  firstRequestInputTokens: z.number().int().nonnegative().optional(),
+  firstRequestCachedInputTokens: z.number().int().nonnegative().optional(),
+  firstRequestCacheHitRatio: z.number().min(0).max(1).optional(),
+});
+
 // `DroppedSignalDigest`（`dropped-signals.ts`）の写し。型の対応は `dropped-signals.ts` が `satisfies` で縛る
 const droppedSignalDigestSchema = z.object({
   id: z.string(),
@@ -647,6 +665,8 @@ export const journalEntrySchema = z.discriminatedUnion('type', [
         }),
       )
       .optional(),
+    // peer の行（site: 'peer'）だけが持つ。取れない行（Claude の peer・旧い runner）は欄ごと無い
+    requestStats: requestStatsSchema.optional(),
     // `mainLoopUsage` は持たない: 読み手がおらず、同じ値は `turn_timing.tokens` にある。古い行に残る欄は `z.object` が黙って捨てる
   }),
   // `turn_usage` に相乗りさせない: 消費の行は増分がある回にしか書かれず、失敗したターン・増分がゼロだった回の文脈占有が落ちるため
@@ -660,6 +680,9 @@ export const journalEntrySchema = z.discriminatedUnion('type', [
     sessionId: z.string().optional(),
     turnSucceeded: z.boolean(),
     contextUsage: contextUsageObservationSchema,
+    // そのターンでモデルへ出した要求の本数と、メインループだけの消費。取れなかった回は欄ごと無い（0 を埋めない）。古い行・古い runner は持たない
+    numTurns: z.number().int().nonnegative().optional(),
+    mainLoop: mainLoopTokensSchema.optional(),
   }),
   // クローンの1ターンを段に分けた時間（#5086）。1ターン1行。段の名前と意味は `turn-timing.ts` の `TurnTimingPhase`。
   // 欄を `.optional()` にして既定値で埋めない: 測れなかった段を「0 秒だった」と読ませないため
@@ -1489,6 +1512,10 @@ export const jobSchema = z.object({
   // `status` では表さない: `done` は idle・背景待ち・完了の全部を兼ねるので、台帳の軸だけでは見分けられない。背景待ちでない報告・`closed`・`running` を書く経路で下りる
   // 上限（6 時間）を過ぎると読み手が無視する（`job-awaiting-background.ts`）。欄が無い台帳・古いデーモンの読みは「保留なし」へ倒れる（今までどおり倒す側）
   awaitingBackgroundSince: isoDateTime.optional(),
+  // `status` が `done` へ入った時刻。`done` の間は進めず、`done` 以外へ動くと消える（`manager.ts` の `#persist`）
+  // `updatedAt` では測らない: `done` のあとも `rescue_ref`・未 push の観測などの書き込みで進み、待機の長さの基準にならない。自動の畳みの「手が空いてから6時間」が永久に届かなくなる
+  // 欄が無い既存の `done` は、デプロイ後の最初の書き込みで「いま」が入る。畳みが遅れるだけで、早まることはない（安全側）
+  doneSince: isoDateTime.optional(),
   // 台帳に持つ: 背景処理の完了待ちで畳んだ報告の在庫をプロセス内にだけ置くと、配る前にデーモンが再起動（夜の反映）したとき件数も冒頭も消え、クローンに一度も届かないため（#4626）
   // 正はプロセス内の在庫（`manager.ts` の `WithheldReportMemory`）で、これはその写し。`restore()` が読み戻す。`excerpts` は配るときと同じ字数の予算の内に詰めてある
   withheldReports: z

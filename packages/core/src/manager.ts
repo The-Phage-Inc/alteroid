@@ -127,6 +127,7 @@ import type {
 } from './schema.js';
 import { externalOutputLimits } from './schema.js';
 import { describeUnreadableManagerRow, UnreadableJobError, type Stores } from './store.js';
+import { isResumableAfterSwap } from './job-awaiting-background.js';
 import { isManagerInFlight } from './job-status-running.js';
 import { type ManagerClosedApply, pidsSaturationSignsOf } from './manager-closed-apply.js';
 import type { ManagerClosedFrontReceiver } from './manager-closed-front.js';
@@ -160,6 +161,7 @@ import { createWindows } from './manager-pool-windows.js';
 import type { ManagerReportApply } from './manager-report-apply.js';
 import { ManagerReattach } from './manager-reattach.js';
 import { ManagerResume } from './manager-resume.js';
+import { AwaitingBackgroundStallWatch } from './manager-awaiting-background-stall-watch.js';
 import { noteProgressEvent, SilenceWatch } from './manager-silence-watch.js';
 import {
   bucketManagersByRunner,
@@ -436,6 +438,8 @@ export interface ManagerSummary {
   request: string;
   startedAt: string;
   updatedAt: string;
+  /** `Job.doneSince`。`done` のときだけ載り、自動の畳みの「手が空いてから」の起点になる（`updatedAt` は `done` のあとも進む）。 */
+  doneSince?: string;
   sessionId?: string;
   lastReport?: string;
   /**
@@ -1136,6 +1140,13 @@ export interface ManagerPool {
    */
   noteSilentManagers(): Promise<void>;
   /**
+   * 背景処理待ちで報告を畳んだ `done` の担当のうち、runner が数える背景処理が 0 本になってから（または最後の進捗の出来事から）
+   * `MANAGER_AWAITING_BACKGROUND_STALL_NOTICE_MS`（10 分）次のターンが始まらないものを、1 episode につき 1 通だけクローンの受信箱へ知らせる。
+   * 背景処理の本数の観測が無い担当は判定しない（0 と読まない）。自動では起こさず、何も止めず、台帳にも書かない。回復は日誌のみ。
+   * 帳面はプロセス内。1件の失敗で残りを止めない。
+   */
+  noteStalledAwaitingBackground(): Promise<void>;
+  /**
    * 退避 ref（`refs/alteroid-rescue/…`）の後始末を1周する。
    * 台帳（`Job.lastRescue`）に無い ref は触らない（孤児を消さない）。消した印は `pushed.removal` に残し、
    * `pushed` は消さない。走査の間隔はここで空ける（全委譲の台帳を読むので毎分は撃たない）。
@@ -1755,6 +1766,7 @@ class Pool implements ManagerPool {
   readonly #denialRenotifier: DenialRenotifier;
   /** running のまま無音の担当への知らせ（A2）。`createFoldHeld` の外で作る: 6 協力者の束の口を動かさないため。 */
   readonly #silenceWatch: SilenceWatch;
+  readonly #awaitingBackgroundStallWatch: AwaitingBackgroundStallWatch;
   readonly #rescueSweeper: RescueSweeper;
   readonly #rescueStash: ManagerRescueStash;
   /** 枠で止まった担当の起こし直し（`UsageWake`。周回の掃き・鍵の回転の起こし・印の解除）。欄は上の `#usageStopped` などをこの `Pool` が持ち、参照を渡している。 */
@@ -1989,6 +2001,19 @@ class Pool implements ManagerPool {
         this.#emit(managerId, 'report', text);
       },
       // 呼び出しの形は `exchange-kind-coverage.test.ts` が `manager-silence-watch.ts` の中で数える
+      journalExchange: this.#journalExchange.bind(this),
+    });
+    this.#awaitingBackgroundStallWatch = new AwaitingBackgroundStallWatch({
+      records: this.#records,
+      now: () => this.#now(),
+      stopped: () => this.#stopped,
+      withheldCount: (managerId) => this.#withheld.awaitingBackgroundOf(managerId)?.withheldReports,
+      liveBackgroundTasks: (record) =>
+        this.#observedSessionField('sessionBackgroundTasks', record.job.runnerId, record.job.id),
+      emitReport: (managerId, text) => {
+        this.#emit(managerId, 'report', text);
+      },
+      // 呼び出しの形は `exchange-kind-coverage.test.ts` が `manager-awaiting-background-stall-watch.ts` の中で数える
       journalExchange: this.#journalExchange.bind(this),
     });
     this.#rescueSweeper = e.rescueSweeper;
@@ -3102,8 +3127,9 @@ class Pool implements ManagerPool {
 
   /**
    * 観測しかしない: `attached` も `status` も動かさず、resume も挑まない（挑めば10秒ごとに全台へ resume を撃つことになる）。
-   * `running` / `waiting_human` だけを見る: `done` は待機で runner がセッションを畳んでいるのが正常な回もあり、
-   * ⚠ を付けると起動のたびに終わった委譲へ警告が並んで本当に困っている1本が埋もれる。
+   * `running` / `waiting_human`（と背景処理の完了待ちで閉じた `done`）だけを見る: ただの `done` は待機で runner がセッションを畳んでいるのが正常な回もあり、
+   * ⚠ を付けると起動のたびに終わった委譲へ警告が並んで本当に困っている1本が埋もれる。背景待ちの `done` は、セッションが名簿から消えたら
+   * 待っていた完了の知らせが来ないので、走行中と同じく困っている側に数える（`isResumableAfterSwap`）。
    * その委譲がその器に置かれる前の観測（`runnerSessionSince`）は使わない: `start` から応答までの窓の「まだ載っていない」を「消えた」と読まない。
    */
   #noteMissingSessions(): void {
@@ -3112,8 +3138,7 @@ class Pool implements ManagerPool {
     for (const record of this.#records.values()) {
       const runnerId = record.job.runnerId;
       if (runnerId === undefined) continue;
-      const status = record.job.status;
-      if (!isManagerInFlight(status)) continue;
+      if (!isResumableAfterSwap(record.job, () => this.#now())) continue;
       const observed = sessions.get(runnerId);
       if (observed === undefined) continue;
       const since = record.runnerSessionSince ?? record.job.createdAt;
@@ -3818,6 +3843,10 @@ class Pool implements ManagerPool {
     this.#silenceWatch.sweep();
   }
 
+  async noteStalledAwaitingBackground(): Promise<void> {
+    this.#awaitingBackgroundStallWatch.sweep();
+  }
+
   /**
    * 前任として受けてよいかを確かめる。断るときは投げる（黙って止めない: 止めるのはクローンの判断）。
    * 受けるのは failed / lost / stopped、および像に居ない（`#retire` 済み）か、像が居ても生きていない done。
@@ -4056,7 +4085,8 @@ class Pool implements ManagerPool {
       if (job.status === 'lost') continue;
 
       // 古い写し（ループ先頭の `job`）で resume を決めない: 待っている間に `abort()` が `stopped` を書いて `#retire` していると、`stopped` を `running` で上書きして起こし直す。resume しうる写しだけ像を載せる直前に読み直し、`await` の間に像が載りうるので読んだ後にもう一度 `#records` を見る。
-      const resumable = isManagerInFlight(job.status);
+      // 背景処理の完了待ちで閉じた `done` も起こす（`isResumableAfterSwap`）: runner がセッションを持っていない以上、完了の知らせは背景処理ごと消えている。
+      const resumable = isResumableAfterSwap(job, () => this.#now());
       const fresh = resumable ? ((await this.#latestJobOf(job.id)) ?? job) : job;
       if (resumable && this.#records.has(job.id)) continue;
       if (fresh.status === 'lost') continue;
@@ -4064,7 +4094,7 @@ class Pool implements ManagerPool {
       const record: ManagerRecord = { job: { ...fresh }, waiting: [], attached: false };
       this.#records.set(job.id, record);
 
-      if (!isManagerInFlight(fresh.status)) continue;
+      if (!isResumableAfterSwap(fresh, () => this.#now())) continue;
 
       const runner = await this.#runnerOf(record);
       if (!runner) continue;
@@ -6015,6 +6045,10 @@ class Pool implements ManagerPool {
     record.job.updatedAt = this.#nowIso();
     // `done` 以外へ動く書き込み（`manager_send` の `running`・`ask` の `waiting_human`・`failed` など）は背景待ちの保留を下ろす。状態を変える経路は多く、個別に下ろすと1つ漏れた経路の印だけが残るので、書き込みの1本の口に置く
     if (record.job.status !== 'done') delete record.job.awaitingBackgroundSince;
+    // `doneSince` も同じ口で: `done` へ入った最初の書き込みで付け、`done` のままの書き込みでは動かさず、`done` を出たら消す（`done`→`running`→`done` で付け直される）。
+    // 欄が無い既存の `done` は次の書き込みで「いま」が入る（畳みが遅れるだけの安全側）。
+    if (record.job.status !== 'done') delete record.job.doneSince;
+    else record.job.doneSince ??= record.job.updatedAt;
     // 生存の時刻は別のタイマーで進めず、書くついでに進める: 委譲ごとにタイマーが増え、進める条件を2箇所で判定することになる。
     // 応えているプロセスが違うなら進めない: 入れ替わった器の貸し出しが生き続け、引き取れる時刻が来ない。
     const lease = record.job.lease;

@@ -1,6 +1,6 @@
 import type { SessionStore } from '@anthropic-ai/claude-agent-sdk';
 
-import type { ArchiveContinuity } from './archive-continuity.js';
+import type { ArchiveContinuity, ArchiveWriteOptions } from './archive-continuity.js';
 import type { AttachmentStore } from './attachment.js';
 import { sha256Hex, type AuthStore } from './auth.js';
 import type { CodexChatgptAuthStore } from './codex-chatgpt-auth.js';
@@ -1241,13 +1241,17 @@ export interface ArchiveWrite {
  * `absent` は行自体が門より前に積まれた（確かめる機会自体が無かった）。1つへ畳むと確かめていないことを確かめた側へ寄せてしまう
  * （`archive-continuity.ts` の「`'unknown'` を `'continues'` に倒さない」と同じ種類の誤り）。
  *
- * 不変条件: `first + continues + diverged + unknown + absent === rows`（`verifyTranscriptArchiveContract()` が全 `sessionId` について測る）。
+ * `reseeded` を `continues` に畳まない: 前と先頭が合わないが、器が resume の材料を置き直した（前の退避を含まない）ことが分かっている行で、
+ * 前の行を覆うとは言えない（`archive-prune.ts`）。`diverged` にも畳まない: こちらは置き直しではないのに食い違った本当の異常。
+ *
+ * 不変条件: `first + continues + diverged + unknown + reseeded + absent === rows`（`verifyTranscriptArchiveContract()` が全 `sessionId` について測る）。
  */
 export interface ArchiveContinuityTally {
   readonly first: number;
   readonly continues: number;
   readonly diverged: number;
   readonly unknown: number;
+  readonly reseeded: number;
   readonly absent: number;
 }
 
@@ -1282,7 +1286,11 @@ export interface TranscriptArchive {
    * NUL: `sessionId` の NUL は `InvalidArchiveSessionIdError` で断る。`transcript`（本文）の NUL は落として残す（3実装とも。指紋と連続性は落とす前の本文で取る）。
    * 読むだけの口（`read`・`readTail`・`remove`）は NUL を含む id でも断らず `missing` を返す。
    */
-  archive(sessionId: string, transcript: string): Promise<ArchiveWrite>;
+  archive(
+    sessionId: string,
+    transcript: string,
+    options?: ArchiveWriteOptions,
+  ): Promise<ArchiveWrite>;
   /** 新しい順。 */
   list(): Promise<ArchiveEntry[]>;
   /**
@@ -1808,6 +1816,26 @@ export interface SessionTranscriptTail {
    * - 測れないとき（実装が対応していない、またはエラー）は `null`。`0` を返さない: `0` は「測って0バイトだった」という実測で、「測れなかった」の代用にしない（AGENTS.md 地雷表「取れない軸に 0 の行を作る」）。
    */
   measureSize(key: LostSessionGrave): Promise<number | null>;
+
+  /**
+   * マネージャーの resume の材料（主の記録。subpath '' だけ）を、CLI が読み込みのときに捨てる分を除いて返す。
+   * `SessionStore.load()` は SDK の契約（全件）で変えない: クローンが `sessionStore` としてそのまま使っているため。
+   * 省略可能: 対応しない預かり先は `load()` に落ちる（呼び出し側は `SessionLoaders#loadSession`）。
+   */
+  loadForResume?(key: LostSessionGrave): Promise<ResumeSeedLoad | null>;
+}
+
+/** {@link SessionTranscriptTail.loadForResume} の返り値。 */
+export interface ResumeSeedLoad {
+  entries: unknown[];
+  /** 減らしたか。 */
+  reduced: boolean;
+  /** 減らした／減らさなかった理由（日誌に書く）。 */
+  reason: 'unclassified-rows' | 'under-threshold' | 'no-boundary' | 'after-last-boundary';
+  /** 預かっている主の記録の全体のバイト（`line_bytes` の合計。未判定の行が在れば測っていない）。 */
+  totalBytes: number | undefined;
+  /** 送るバイト。 */
+  sentBytes: number | undefined;
 }
 
 /**

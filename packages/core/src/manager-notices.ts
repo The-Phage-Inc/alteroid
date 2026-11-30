@@ -592,6 +592,14 @@ export function restartNudge(
       'まだ必要なら聞き直し、不要なら中断していた作業の続きを進めよ。'
     );
   }
+  // ここへ `done` が来るのは背景処理の完了待ちで閉じた回だけ（`isResumableAfterSwap`）。「中断していた作業」とだけ言うと、待っていた作業者が
+  // まだ走っていて知らせが後から来る前提で、何も確かめずにターンを閉じ直しうる。
+  if (status === 'done') {
+    return (
+      `${head}あなたが完了を待っていた背景処理（作業者・背景のコマンド）は器と一緒に止まっていて、完了の知らせは来ない。` +
+      '作業者が途中まで残したもの（作業ツリー・枝・PR）を確かめてから、続きを進めよ。'
+    );
+  }
   return `${head}中断していた作業の続きを進めよ。`;
 }
 
@@ -787,6 +795,37 @@ export function describeSilenceNotice(input: {
     `${last}。${tool}` +
     '止まっていると断定はできない: 長いビルド・道具を呼ばない長い推論・出力の少ない長い道具・外部サービスの待ちなど、正常な長い無音もある。' +
     '`manager_transcript` で生ログの末尾を読んで確かめ、必要なら `manager_send` で状況を聞くか、止めること。デーモンは何も止めていない。'
+  );
+}
+
+/**
+ * 背景処理待ちで畳んだ担当が、背景処理 0 本のまま次のターンを始めないときの知らせ。**自動では起こさない**（起こすかはクローンの判断）。
+ * 断定の強さは「見込みが高い」まで: runner の観測は最大 10 秒遅れ、CLI の通知の遅れも 0 ではない。
+ */
+export function describeAwaitingBackgroundStall(input: {
+  managerId: string;
+  elapsedMs: number;
+  /** 畳んだ報告の本数（在庫の `count`） */
+  withheldCount: number;
+}): string {
+  return (
+    `[${input.managerId}] 背景処理の完了待ちでターンを閉じたが、runner が数える背景処理が 0 本になってから ` +
+    `${formatDurationMinutes(input.elapsedMs)}、次のターンが始まっていない（進捗の出来事も無い）。` +
+    '完了の知らせで担当が起きていない見込みが高い。' +
+    `畳んだ報告が ${input.withheldCount} 本ある。` +
+    '`manager_send` で続きを促すこと（alteroid は自動では起こさない）。'
+  );
+}
+
+/** 背景処理待ちの停滞を知らせた episode の後に、出来事が戻ったときの日誌の本文（受信箱へは出さない）。 */
+export function describeAwaitingBackgroundStallRecovered(input: {
+  managerId: string;
+  lastEventType: string;
+  lastEventAt: string;
+}): string {
+  return (
+    `[${input.managerId}] の背景処理待ちの停滞が解けた（出来事が戻った: ${input.lastEventType}・${input.lastEventAt}）。` +
+    '受信箱には出さない。'
   );
 }
 

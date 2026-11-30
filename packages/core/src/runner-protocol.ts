@@ -19,6 +19,8 @@ import {
   contextUsageObservationSchema,
   externalOutputSchema,
   jobStatusSchema,
+  mainLoopTokensSchema,
+  requestStatsSchema,
   rescueWorktreeSchema,
 } from './schema.js';
 import { systemErrorFactsSchema } from './system-error.js';
@@ -1114,6 +1116,8 @@ export const runnerEventSchema = z.discriminatedUnion('type', [
     sessionId: z.string().optional(),
     models: z.record(z.string(), usageTotalsSchema),
     unmetered: z.boolean().optional(),
+    // 旧い runner は送らない（optional）。旧いデーモンは未知の欄を `z.object` が黙って捨てるので、新しい runner が送っても壊れない
+    requestStats: requestStatsSchema.optional(),
   }),
   /**
    * 消費（`usage`）に相乗りさせない: `usage` は `event.succeeded` の内側でしか出ず、失敗したターンの文脈占有が残らないため、
@@ -1125,6 +1129,9 @@ export const runnerEventSchema = z.discriminatedUnion('type', [
     sessionId: z.string().optional(),
     turnSucceeded: z.boolean(),
     contextUsage: contextUsageObservationSchema,
+    // 古い runner は送らないので optional。取れなかった回は欄ごと無い
+    numTurns: z.number().int().nonnegative().optional(),
+    mainLoop: mainLoopTokensSchema.optional(),
   }),
   /** 文言は言い換えずそのまま運ぶ: claude.ai の画面と人間が突き合わせられなくなるため。 */
   z.object({
@@ -1165,6 +1172,12 @@ export const runnerEventSchema = z.discriminatedUnion('type', [
     id: z.string().min(1).optional(),
     body: z.string().optional(),
     ref: z.object({ id: z.string().min(1), chars: z.number().int().nonnegative() }).optional(),
+    /**
+     * この器が resume の材料として自分で置いた jsonl 本文の指紋（`chars`: UTF-16 コード単位の長さ、`md5`: utf8 の md5）。置いた回だけ載る。
+     * デーモンは、前の退避と先頭が合わなくても本文がこの指紋の材料で始まれば `reseeded` と判定し、`diverged`（誤報）にしない。
+     * 小さい値なので出来事に載せ、本文の側には混ぜない。古いデーモンの `z.object` は知らない欄を捨てるだけなので、載せても読める。
+     */
+    reseed: z.object({ chars: z.number().int().nonnegative(), md5: z.string().min(1) }).optional(),
   }),
   z.object({
     type: z.literal('closed'),

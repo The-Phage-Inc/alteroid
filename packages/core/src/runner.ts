@@ -20,6 +20,7 @@ import type {
   AgentDelegationNotified,
   AgentDelegationStarted,
   AgentEvent,
+  AgentLiveBackgroundTask,
 } from './agent-events.js';
 import type {
   AgentContextOutcome,
@@ -35,6 +36,7 @@ import type {
 } from './agent-hooks.js';
 import { DEFAULT_AGENT_PROVIDER_ID, type AgentProviderId } from './agent-ports.js';
 import { resolvePeerOpening, samePeerOpening, type PeerOpening } from './agent-provider-peers.js';
+import { PeerCreditsHold } from './peer-credits-hold.js';
 import { describeRunWatchRewrite, planRunWatchCompact } from './bash-run-watch-compact.js';
 import { describeBashToolTimeoutRaise, planBashToolTimeoutRaise } from './bash-tool-timeout.js';
 import { resolveEffectiveBashEnvGuard } from './bash-env-guard.js';
@@ -205,6 +207,7 @@ import {
 import { outwardCommandsIn } from './outward-commands.js';
 import {
   chownTreeSync,
+  fingerprintSeedJsonl,
   parseTranscriptEntries,
   placePeersInCodexHome,
   placeResumeMaterialAsChild,
@@ -257,6 +260,7 @@ import { RunnerBashGuard } from './runner-bash-guard.js';
 import { OWNER_RECORDABLE_TASK_TYPES } from './runner-background-task-rows.js';
 import { RunnerStopObserver } from './runner-stop-observer.js';
 import { RunnerSubagentStopObserver } from './runner-subagent-stop.js';
+import { owedWakeReopenedNudge, RunnerOwedWake } from './runner-owed-wake.js';
 import { RunnerDenialJudge } from './runner-denial-judge.js';
 import { RunnerDenialNotice } from './runner-denial-notice.js';
 import { RunnerFailureClassifier, resultTextOf } from './runner-failure-classify.js';
@@ -837,6 +841,9 @@ class Host implements RunnerHost {
   #peerOpening: PeerOpening = { open: [], closed: [] };
   /** 判定を1本ずつ流す鎖（鍵と ChatGPT ログインが同時に降りても、ソケットを2回開かず名乗りが前後しない）。 */
   #peerChain: Promise<void> = Promise.resolve();
+  /** 残高切れで閉じている peer と、クローンへ知らせ済みかの記録。 */
+  readonly #creditsHold = new PeerCreditsHold();
+  #creditsReopenTimer: ReturnType<typeof setTimeout> | null = null;
   // 起こすたびに評価し直さない: 評価はプロセスを1本起こす操作で、人間のスクリプト次第で委譲そのものが遅くなるため
   readonly #profile: ProfileApplier | undefined;
   /** 最後に名乗った（起動時は構築時に読んだ）接続先の表示行。器だけの状態からの変化だけを名乗るための基準。 */
@@ -992,7 +999,7 @@ class Host implements RunnerHost {
     this.#codexAuthTimer = codexAuthTimer;
     // 起動時の判定（多くは閉じていて、デーモンが繋いで資格を降ろしたときに開く）
     if (this.#peer !== undefined) {
-      const initial = resolvePeerOpening(this.#peerPresence());
+      const initial = resolvePeerOpening(this.#peerPresence(), this.#creditsHold.closed());
       // 開く側はソケットを開いてから立てる（`#refreshPeers`）。閉じている側は最初から名乗れる
       if (initial.open.length === 0) this.#peerOpening = initial;
       else void this.#refreshPeers();
@@ -1318,7 +1325,10 @@ class Host implements RunnerHost {
       }
     }
     this.#announceAnthropicRoute();
-    // `CODEX_API_KEY` が届いた・外れたら peer の開閉が変わる
+    // `CODEX_API_KEY` が届いた・外れたら peer の開閉が変わる。鍵が置き直されたら残高切れの閉じも解く（人間が残高を足した鍵かもしれない）
+    if (before.get(CODEX_API_KEY_ENV_NAME) !== after.get(CODEX_API_KEY_ENV_NAME)) {
+      this.#resetCreditsHold();
+    }
     await this.#refreshPeers();
     return fingerprints;
   }
@@ -1357,7 +1367,7 @@ class Host implements RunnerHost {
     const peer = this.#peer;
     if (peer === undefined) return Promise.resolve();
     const run = async (): Promise<void> => {
-      let opening = resolvePeerOpening(this.#peerPresence());
+      let opening = resolvePeerOpening(this.#peerPresence(), this.#creditsHold.closed());
       if (opening.open.length > 0 && this.#peerSocket === undefined) {
         try {
           this.#peerSocket = await peer.openSocket();
@@ -1386,6 +1396,45 @@ class Host implements RunnerHost {
     const next = this.#peerChain.then(run, run);
     this.#peerChain = next.catch(() => undefined);
     return next;
+  }
+
+  #closedPeerReason(provider: AgentProviderId): string | undefined {
+    return this.#peerOpening.closed.find((entry) => entry.provider === provider)?.reason;
+  }
+
+  #onPeerCredits(provider: AgentProviderId, detail: string): { notify: boolean } {
+    const held = this.#creditsHold.hold(provider, detail, Date.now());
+    void this.#refreshPeers();
+    this.#armCreditsReopen();
+    return held;
+  }
+
+  #onPeerSucceeded(provider: AgentProviderId): void {
+    if (!this.#creditsHold.succeeded(provider)) return;
+    void this.#refreshPeers();
+  }
+
+  // 閉じている間の最短の開き直しの時刻に1本だけ張る。発火したら外して判定し直し、まだ閉じているものがあれば張り直す
+  #armCreditsReopen(): void {
+    if (this.#creditsReopenTimer !== null) clearTimeout(this.#creditsReopenTimer);
+    this.#creditsReopenTimer = null;
+    const at = this.#creditsHold.nextReopenAt();
+    if (at === undefined) return;
+    const timer = setTimeout(
+      () => {
+        this.#creditsReopenTimer = null;
+        if (this.#creditsHold.reopenDue(Date.now())) void this.#refreshPeers();
+        this.#armCreditsReopen();
+      },
+      Math.max(0, at - Date.now()),
+    );
+    timer.unref?.();
+    this.#creditsReopenTimer = timer;
+  }
+
+  #resetCreditsHold(): void {
+    if (!this.#creditsHold.reset()) return;
+    this.#armCreditsReopen();
   }
 
   /** セッションへ渡す peer（開いている provider が無い・ソケットが無いなら `undefined` = 道具を出さない）。 */
@@ -1608,7 +1657,9 @@ class Host implements RunnerHost {
   }
 
   async setCodexAuth(push: CodexAuthPush): Promise<CodexAuthMirrorStatus> {
+    const revisionBefore = this.#codexAuth.status().revision;
     await this.#codexAuth.set(push);
+    if (this.#codexAuth.status().revision !== revisionBefore) this.#resetCreditsHold();
     // ログインが届いた・外れた（ログアウト）なら peer の開閉が変わる。トークンの更新では変わらない
     await this.#refreshPeers();
     return this.#codexAuth.status();
@@ -1661,7 +1712,15 @@ class Host implements RunnerHost {
       permissionMode: this.#permissionMode,
       bashGuard: this.#bashGuard,
       // 組むたびに読み直す口を渡す: 開閉は資格が届く・外れるたびに変わるため
-      ...(this.#peer === undefined ? {} : { peer: () => this.#sessionPeer() }),
+      ...(this.#peer === undefined
+        ? {}
+        : {
+            peer: () => this.#sessionPeer(),
+            peerClosedReason: (provider: AgentProviderId) => this.#closedPeerReason(provider),
+            onPeerCredits: (provider: AgentProviderId, detail: string) =>
+              this.#onPeerCredits(provider, detail),
+            onPeerSucceeded: (provider: AgentProviderId) => this.#onPeerSucceeded(provider),
+          }),
       codexAuth: this.#codexAuth,
       profileEnv: () => this.#profile?.env() ?? {},
       mcpServers: () => this.#mcpServers?.servers,
@@ -1715,7 +1774,8 @@ class Host implements RunnerHost {
       ...(this.#readPids === undefined
         ? {}
         : { pidsPressureFn: () => this.#pidsPressureReading() }),
-      stashArchive: (body: string) => this.#stashArchive(managerId, body),
+      stashArchive: (body: string, reseed?: { chars: number; md5: string }) =>
+        this.#stashArchive(managerId, body, reseed),
     });
     this.#generations.set(session, sessionGeneration);
     this.#sessions.set(managerId, session);
@@ -1970,7 +2030,14 @@ class Host implements RunnerHost {
       const body = this.#archiveStash.get(entry.managerId, entry.id);
       if (body === undefined) continue;
       // 元の id を載せる: デーモンが同じ id を参照で取り寄せ中・取り終えなら、本文を二重に置かないため（#4899）
-      this.#emit({ type: 'archive', managerId: entry.managerId, id: entry.id, body });
+      this.#emit({
+        type: 'archive',
+        managerId: entry.managerId,
+        id: entry.id,
+        body,
+        // 預けた時点の指紋を添える: 送り直しが先に着いても、置き直しの退避を diverged（誤報）にしないため
+        ...(entry.reseed === undefined ? {} : { reseed: entry.reseed }),
+      });
       this.deleteArchive(entry.managerId, entry.id);
       sent += 1;
     }
@@ -2032,8 +2099,12 @@ class Host implements RunnerHost {
   // いつも預けて参照を送る（#4485）: 2026-10-13T16:54Z、デーモンの名乗りを覚えていない回に 155MB の本文が SSE の1行で届き、
   // デーモンのループが 3.8 秒塞がった（ヒープ 1722/1759MB）。本文を載せる道を残すと、いつでも同じことが起きる。
   // そのため名乗りで切り替えず、名乗り自体も消した（#5701）
-  #stashArchive(managerId: string, body: string): { id: string; chars: number } {
-    return this.#archiveStash.put(managerId, body);
+  #stashArchive(
+    managerId: string,
+    body: string,
+    reseed?: { chars: number; md5: string },
+  ): { id: string; chars: number } {
+    return this.#archiveStash.put(managerId, body, reseed);
   }
 
   #attachmentInput(
@@ -2304,6 +2375,8 @@ class Host implements RunnerHost {
     this.#scratchTimer = null;
     if (this.#codexAuthTimer !== null) clearInterval(this.#codexAuthTimer);
     this.#codexAuthTimer = null;
+    if (this.#creditsReopenTimer !== null) clearTimeout(this.#creditsReopenTimer);
+    this.#creditsReopenTimer = null;
     this.#scratchAbort.abort();
     // どの段が失敗しても後の待ちと閉じは必ず走らせる（#5972）: `Promise.all` は1本の拒否で抜け、peer の口・道具の口が開いたまま残る。
     // 失敗は stderr に残し、最後に最初の1件を投げ直す: 呼び手（apps/runner の停止）は `.catch` で受けて口を閉じる側へ進み、投げ直しで落ちない。黙らせると、畳みが不完全だったことを呼び手が知れない
@@ -2478,6 +2551,10 @@ interface RunnerSessionOptions {
   permissionRules: () => readonly string[];
   // 値で渡さない（関数で受ける）: 資格が届く・外れるたびに開閉が変わるため
   peer?: () => RunnerPeerOptions | undefined;
+  // `peer` は閉じていると undefined になるので、閉じた理由を引く口と、残高切れ・成功を host へ返す口は別に持つ
+  peerClosedReason?: (provider: AgentProviderId) => string | undefined;
+  onPeerCredits?: (provider: AgentProviderId, detail: string) => { notify: boolean };
+  onPeerSucceeded?: (provider: AgentProviderId) => void;
   managerTools?: RunnerManagerToolsOptions;
   // 終わり方は `#finish()` を通ったときだけ渡る（`stop()` は渡さない）: 落ちた・失効した CLI の木と、人間・畳みの停止の木を host が見分けるため。
   // 例外は鍵の付け替えの畳みで背景処理を畳んだ回（`abandonTree`。#5044）: 結果の受け手が居なくなった木で、守ると畳んだ後も走り続けるため
@@ -2504,7 +2581,10 @@ interface RunnerSessionOptions {
   /** 器の pids と、器の上の担当の本数。渡されたときだけ、上限に近ければ道具の結果へ知らせを添える。 */
   pidsPressureFn?: () => Promise<PidsPressureReading | undefined>;
   /** 生ログの退避の本文を runner に預け、参照を返す（#4485）。 */
-  stashArchive: (body: string) => { id: string; chars: number };
+  stashArchive: (
+    body: string,
+    reseed?: { chars: number; md5: string },
+  ) => { id: string; chars: number };
   finishUnpushedWorkFn?: (options?: { signal?: AbortSignal }) => Promise<UnpushedWorkResult>;
 }
 
@@ -2547,6 +2627,9 @@ class RunnerSession {
   readonly #reportEmitter: RunnerReportEmitter;
   readonly #requestQueue: RunnerRequestQueue;
   readonly #peer: (() => RunnerPeerOptions | undefined) | undefined;
+  readonly #peerClosedReason: ((provider: AgentProviderId) => string | undefined) | undefined;
+  readonly #onPeerCredits: RunnerSessionOptions['onPeerCredits'];
+  readonly #onPeerSucceeded: RunnerSessionOptions['onPeerSucceeded'];
   readonly #onPeersParked: ((parked: ParkedPeers) => void) | undefined;
   readonly #onCloseRescue: ((rescue: Promise<unknown>) => void) | undefined;
   readonly #managerTools: RunnerManagerToolsOptions | undefined;
@@ -2595,7 +2678,10 @@ class RunnerSession {
   readonly #rescueMaxWorktrees: number | undefined;
   readonly #readCgroupEventCountersFn: () => Promise<CgroupEventCounters>;
   readonly #pidsPressureFn: (() => Promise<PidsPressureReading | undefined>) | undefined;
-  readonly #stashArchive: (body: string) => { id: string; chars: number };
+  readonly #stashArchive: (
+    body: string,
+    reseed?: { chars: number; md5: string },
+  ) => { id: string; chars: number };
   readonly #pidsPressureNotices = new PidsPressureNotices();
   readonly #staleUntrackedNotices = new StaleUntrackedNotices();
   readonly #peerApprovalNotices = new PeerApprovalNotices();
@@ -2702,6 +2788,8 @@ class RunnerSession {
   // 置き直しを1本ずつ流す: `applyFlagSettings` は一覧を丸ごと置き換えるので、追い越すと古い一覧が後から勝つため
   #sessionAllowRulesPush: Promise<unknown> = Promise.resolve();
   readonly #resumeState = new RunnerResumeState();
+  /** 主の resume の材料を自分で置いた回の jsonl 本文の指紋。退避の出来事に添える（`#shipArchive`）。 */
+  #seedFingerprint: { chars: number; md5: string } | undefined;
   #tokenFingerprint: string | undefined;
   readonly #nonWorkerTaskIds = new Set<string>();
   // `task_notification` に tool_use_id を載せない古い CLI のために、`task_started` で見た対応を覚える（#4996）
@@ -2710,6 +2798,7 @@ class RunnerSession {
   readonly #cutOffWorkers = new RunnerCutOffWorkers();
   readonly #stopState = new RunnerSubagentStopState();
   readonly #turnTally = new RunnerTurnTally();
+  readonly #owedWake = new RunnerOwedWake();
   readonly #sdkSession = new RunnerSdkSession();
 
   constructor(options: RunnerSessionOptions) {
@@ -2731,6 +2820,9 @@ class RunnerSession {
     this.#onPeersParked = options.onPeersParked;
     this.#onCloseRescue = options.onCloseRescue;
     this.#peer = options.peer;
+    this.#peerClosedReason = options.peerClosedReason;
+    this.#onPeerCredits = options.onPeerCredits;
+    this.#onPeerSucceeded = options.onPeerSucceeded;
     this.#managerTools = options.managerTools;
     this.#codexAuth = options.codexAuth;
     this.#queryFn = options.queryFn;
@@ -3232,6 +3324,31 @@ class RunnerSession {
     this.#onClosed(abandonTree ? { abandonTree: true } : undefined);
   }
 
+  #onPeerTurnSettled(event: {
+    provider: AgentProviderId;
+    ok: boolean;
+    failureKind?: 'auth' | 'credits';
+    detail: string;
+  }): void {
+    if (event.ok) {
+      this.#onPeerSucceeded?.(event.provider);
+      return;
+    }
+    if (event.failureKind !== 'credits') return;
+    const held = this.#onPeerCredits?.(event.provider, event.detail);
+    if (held === undefined || !held.notify) return;
+    // 日誌だけにしない: 残高を足せるのは人間だけで、クローンが頼む案件のため。同じ状態の間は1度だけ（`PeerCreditsHold`）
+    this.#emit({
+      type: 'note',
+      managerId: this.#id,
+      text:
+        `この器で担当 [${this.#id}] の peer（${event.provider}）が残高切れで断られた。Codex の原文: ${event.detail}。` +
+        '人間が残高を足すまで peer は閉じる。30 分おきに1度開き直して試す（資格を置き直しても開き直す）。' +
+        '人間に Codex のワークスペースへ残高を足すよう頼むこと',
+      notifyClone: true,
+    });
+  }
+
   // この担当の note を出す。追加の欄（notifyClone・stall・workerLimit など）を持つ note は `#emit` を直に呼ぶ
   #note(text: string): void {
     this.#emit({ type: 'note', managerId: this.#id, text });
@@ -3448,10 +3565,14 @@ class RunnerSession {
       },
       ...(peer.models === undefined ? {} : { models: peer.models }),
       // 組んだ後に資格が外れたら、相手を起こさずに断る（道具が消えるのは次の組み直し）
-      closedReason: (provider) =>
-        binding.session.#peer?.()?.peers.includes(provider) === true
-          ? undefined
-          : `この器では peer（${provider}）がいま閉じている（資格が外れた。理由は runner_list の peer の行に出る）`,
+      closedReason: (provider) => {
+        if (binding.session.#peer?.()?.peers.includes(provider) === true) return undefined;
+        const reason = binding.session.#peerClosedReason?.(provider);
+        return reason === undefined
+          ? `この器では peer（${provider}）がいま閉じている（資格が外れた。理由は runner_list の peer の行に出る）`
+          : `この器では peer（${provider}）がいま閉じている（${reason}）。Codex へは送っていない`;
+      },
+      onTurnSettled: (event) => binding.session.#onPeerTurnSettled(event),
       askApproval: (source, request) =>
         binding.parked
           ? new Promise<AgentPermissionDecision>((resolve) => {
@@ -3507,6 +3628,7 @@ class RunnerSession {
           ...(report.sessionId === undefined ? {} : { sessionId: report.sessionId }),
           models: report.models,
           ...(report.unmetered ? { unmetered: true } : {}),
+          ...(report.requestStats === undefined ? {} : { requestStats: report.requestStats }),
         }),
       // 作られたファイルを、道具の記録に残らない作り方（コードで書いた等）でも拾う
       scanWorkdir: (dir, sinceMs) => scanPeerWorkdir(dir, sinceMs),
@@ -3768,6 +3890,8 @@ class RunnerSession {
               writer,
             );
             this.#noteSubagentPlacement(configDir, placed);
+            if (placed.seedFingerprint !== undefined)
+              this.#seedFingerprint = placed.seedFingerprint;
             return null;
           } catch (error) {
             this.#note(
@@ -3775,6 +3899,8 @@ class RunnerSession {
             );
           }
         }
+        // SDK が同じ形で書くかは確かめていない: 合わなければデーモンの照合で `diverged` に落ちるだけ
+        this.#seedFingerprint = fingerprintSeedJsonl(seed);
         return seed;
       },
     };
@@ -4199,9 +4325,24 @@ class RunnerSession {
     });
     // `#open()` が印を下ろすので先に読む
     const nudge = this.#workerLimitOnPreRotationKey;
+    // 開く前に読む: 新しいセッションの出来事が借りの帳面を動かす前の、前のプロセスで返っていない借りを取るため
+    const owed = this.#owedWake.takeOwed().map((task) => {
+      const command = this.#stopState.backgroundTaskCommand(task.id);
+      return {
+        ...task,
+        ...(command === undefined ? {} : { command }),
+        outputFile: this.#sdkSession.backgroundWaiters.outputFileOf(task.id),
+      };
+    });
     this.#open(sessionId);
     // 回転前の鍵で作業者が落ちていたなら、続きを促す（#5046）。担当は知らせに従ってターンを終えて待っているので、入れないと止まったままになる
-    if (nudge) this.push(WORKER_LIMIT_REOPENED_NUDGE);
+    // 背景処理の完了で CLI が起こすはずだったターンを回す前に畳んだなら、その知らせの代わりを入れる。入れないと新しいセッションは入力を待って黙る
+    // 2つを1通にまとめる: 別々に push すると、1つ目のターンの後にもう1ターン回るため
+    const nudges = [
+      ...(nudge ? [WORKER_LIMIT_REOPENED_NUDGE] : []),
+      ...(owed.length === 0 ? [] : [owedWakeReopenedNudge(owed)]),
+    ];
+    if (nudges.length > 0) this.push(nudges.join('\n\n'));
   }
 
   #markProgressed(): void {
@@ -4292,7 +4433,8 @@ class RunnerSession {
       }
 
       case 'background_tasks': {
-        // 差分計算をしない（REPLACE 意味論）
+        // 借りの帳面は差し替える前の一覧と比べる（消えた分が借り）。在り高そのものは差分計算をしない（REPLACE 意味論）
+        this.#owedWake.noteLiveSet(event.tasks);
         this.#sdkSession.replaceLiveBackgroundTasks(event.tasks);
         // 起こしを `'result'` の枝だけに任せない: 背景処理の完了は新しい入力を伴わない単独のイベントとしてターンの外で届きうるため
         //    [sdk-verbatim SDKBackgroundTasksChangedMessage]
@@ -4338,7 +4480,9 @@ class RunnerSession {
     // > The level is per-process: nothing is emitted at startup, so consumers must reset to the empty set whenever the session's CLI process (re)starts and let the next membership change repopulate it.
     if (this.#resumeState.observeSessionStarted(event.sessionId)) {
       this.#sdkSession.resetLiveBackgroundTasks();
+      this.#owedWake.resetLiveSet();
     }
+    this.#owedWake.noteTurnActivity();
     // `pluginLoad` が null（init に `plugins` が無い）なら欄ごと省く: 「読み込み結果を観測していない」を空の結果として運ばないため
     this.#emit({
       type: 'session',
@@ -4355,6 +4499,7 @@ class RunnerSession {
   #applyAssistantMessage(event: Extract<AgentEvent, { type: 'assistant_message' }>): void {
     // 作業者の本文を混ぜない: `parentToolUseId` が付いたものは Task の中の別の層の発言のため
     if (event.parentToolUseId === null) {
+      this.#owedWake.noteTurnActivity();
       const said = assistantText(event.blocks);
       // 「応答ではない」と印の付いたメッセージを報告に混ぜない: 上限の英語文言がそのまま「マネージャーの報告」として台帳・日誌・受信箱へ流れるため
       const rejected = assistantFailureOf(event.errorCode, said);
@@ -4391,6 +4536,9 @@ class RunnerSession {
     // の文脈占有が測れなくなる。
     // 文脈占有の観測（SDK への1往復。最大 `CONTEXT_USAGE_READ_TIMEOUT_MS`）は待たず、`report` の後ろで直列に走らせる（積むだけで `await` しない）。
     this.#scheduleContextUsage(event);
+
+    // 成否で絞らない: 失敗で終わったターンでも、CLI が完了の知らせを読んだことに変わりはないため
+    this.#owedWake.noteTurnEnded();
 
     // ターンの区切りで必ず畳む: 持ち越すと前のターンの本文が次の報告に混ざり、言っていないことを言ったことになるため
     const {
@@ -4477,12 +4625,33 @@ class RunnerSession {
         const contextUsage = await this.#observeContextUsage();
         // 成否分岐の外で無条件に emit する: 文脈占有は `usage`（成功したターンだけ）に載せず、失敗したターンも残すため
         if (contextUsage !== undefined) {
+          // 取れたときだけ載せる: 欄ごと無ければ「測れなかった」であり、0 を埋めると「要求 0 本」「読み 0」と読まれる
+          // 整数でない・負の値は取れなかったことにする: 境界のスキーマ（非負の整数）に落ちると、文脈占有の出来事ごと失われるため
+          const isCount = (value: number | undefined): value is number =>
+            value !== undefined && Number.isSafeInteger(value) && value >= 0;
+          const numTurns = event.usage?.numTurns;
+          const mainLoop = event.usage?.mainLoopUsage;
           this.#emit({
             type: 'context_usage',
             managerId: this.#id,
             sessionId,
             turnSucceeded: event.succeeded,
             contextUsage,
+            ...(isCount(numTurns) ? { numTurns } : {}),
+            ...(mainLoop !== undefined &&
+            isCount(mainLoop.inputTokens) &&
+            isCount(mainLoop.outputTokens) &&
+            isCount(mainLoop.cacheReadInputTokens) &&
+            isCount(mainLoop.cacheCreationInputTokens)
+              ? {
+                  mainLoop: {
+                    input: mainLoop.inputTokens,
+                    output: mainLoop.outputTokens,
+                    cacheRead: mainLoop.cacheReadInputTokens,
+                    cacheCreation: mainLoop.cacheCreationInputTokens,
+                  },
+                }
+              : {}),
           });
         }
       })
@@ -4564,6 +4733,7 @@ class RunnerSession {
   #onTaskNotification(event: AgentDelegationNotified): void {
     const taskId = event.taskId;
     if (taskId !== undefined) {
+      this.#owedWake.noteTaskFinished(taskId);
       this.#sdkSession.backgroundWaiters.noteFinished(
         taskId,
         typeof event.outputFile === 'string' ? event.outputFile : null,
@@ -4609,7 +4779,7 @@ class RunnerSession {
   }
 
   /** SDK の背景処理と、背景で流れている peer のターンを合わせた一覧（作業者の背景処理と同じ形）。 */
-  #liveBackgroundTasks(): readonly { id: string; taskType: string }[] {
+  #liveBackgroundTasks(): readonly AgentLiveBackgroundTask[] {
     const peers = this.#peerBroker?.backgroundTasks() ?? [];
     return peers.length === 0
       ? this.#sdkSession.liveBackgroundTasks
@@ -5777,8 +5947,14 @@ class RunnerSession {
     }
     if (result.body.length === 0) return;
     // 本文を SSE の1行で運ばない（#4485）: 数十 MB の行を受け取って解析する間、デーモンのループが塞がるため
-    const ref = this.#stashArchive(result.body);
-    this.#emit({ type: 'archive', managerId: this.#id, ref });
+    const ref = this.#stashArchive(result.body, this.#seedFingerprint);
+    // 材料を自分で置いた回だけ指紋を添える（`'present'` の回は持たない）
+    this.#emit({
+      type: 'archive',
+      managerId: this.#id,
+      ref,
+      ...(this.#seedFingerprint === undefined ? {} : { reseed: this.#seedFingerprint }),
+    });
   }
 
   // `withdrawn: true` を渡すのはここだけ: 直後の `query.close()` で答えが CLI に一度も届かないため（`answer()` は `close()` を伴わず届く）

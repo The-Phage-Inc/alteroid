@@ -41,6 +41,22 @@ export type AgentContentBlock =
   | { type: 'tool_use'; name: string; id?: string; unparsedInputLen?: number }
   | { type: 'other' };
 
+/**
+ * そのターンでモデルを呼んだ回ごとの数から畳んだ、ターンごとの数個の数（配列は残さない）。
+ * 読めない値は欄を置かない（0 を埋めない）。provider が回ごとの入力を報告しないなら、`turn_ended` に載せない。
+ */
+export interface AgentRequestStats {
+  /** モデルを呼んだ回数 */
+  requests: number;
+  /** 1回の呼び出しの入力（キャッシュ込み）の最大値＝文脈の最大 */
+  maxInputTokens?: number;
+  firstRequestInputTokens?: number;
+  /** ターンの最初の呼び出しの入力のうちキャッシュに当たった数 */
+  firstRequestCachedInputTokens?: number;
+  /** 0〜1。最初の入力が 0 か、どちらかが読めなければ置かない */
+  firstRequestCacheHitRatio?: number;
+}
+
 export interface AgentTurnUsage {
   models: Record<string, UsageTotals>;
   sessionId?: string;
@@ -124,9 +140,16 @@ export interface AgentDelegationNotified {
   outputFile?: string;
 }
 
+/** 載っている背景処理の1件。`parentTaskId` は起こした作業者の task の id（担当自身が起こしたものには無い）。 */
+export interface AgentLiveBackgroundTask {
+  id: string;
+  taskType: string;
+  parentTaskId?: string;
+}
+
 interface AgentBackgroundTasksEvent {
   type: 'background_tasks';
-  tasks: readonly { id: string; taskType: string }[];
+  tasks: readonly AgentLiveBackgroundTask[];
 }
 
 interface AgentCompactionEvent {
@@ -155,12 +178,14 @@ export interface AgentTurnEnded {
   type: 'turn_ended';
   succeeded: boolean;
   failure?: SdkFailure;
-  // 失敗の種類。載せるのは認証切れ（人間がログインし直す案件）だけで、他は付けない
-  failureKind?: 'auth';
+  // 失敗の種類。載せるのは認証切れ・残高切れ（どちらも人間が資格を直す案件）だけで、他は付けない
+  failureKind?: 'auth' | 'credits';
   body: string;
   outcome?: string;
   errorLines: readonly string[];
   usage?: AgentTurnUsage;
+  // 取れる provider だけが載せる（Claude の driver は載せない＝取れない）
+  requestStats?: AgentRequestStats;
   // provider が測ったそのターンの所要時間（#5086。SDK の `duration_ms` / `duration_api_ms`）。数値でなければ置かない（0 を埋めない）
   timing?: { durationMs?: number; durationApiMs?: number };
   id?: string;

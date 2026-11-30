@@ -645,6 +645,7 @@ export const managerSummarySchema = z.object({
   requestTruncated: z.literal(true).optional(),
   startedAt: z.string(),
   updatedAt: z.string(),
+  doneSince: jobSchema.shape.doneSince,
   sessionId: z.string().optional(),
   lastReport: z.string().optional(),
   // 一覧で `lastReport` を先頭に切ったときだけ付く（#5089）
@@ -743,6 +744,8 @@ const unrecordedManagerSchema = z.object({
 // HTTP の口（`app.ts` と族のファイル。`GET /usage` は `app-routes-journal.ts`）では組まない: HTTP の口とこのファイルは循環 import で、その最上位で `unrecordedManagerSchema` を使って `.extend()` すると評価順次第で未定義のまま `z.array()` へ渡り、zod が例外を投げることがあるため。
 export const usageResponseSchema = usageAggregateSchema.extend({
   breakdown: usageBreakdownSchema,
+  // `bySite` に peer があるときだけ載せ、無ければ鍵ごと無い: peer を使っていない器の応答を変えないため。peer の行の入力とキャッシュ書きの読み方（Claude の行と足して比べない）。
+  peerNotice: z.string().optional(),
   // 台帳と足さない: こちらは claude.ai 側が言っている値で、台帳は自分で数えた推定値のため。
   account: accountUsageStateSchema,
   // `from` / `to` などの絞り込みに影響されない（全期間を突き合わせる）: 変わると、照会範囲の外の委譲が「記録が無い」に化けるため。
@@ -1546,7 +1549,7 @@ const archiveEntrySchema = z.object({
       '消したときの本文の素の UTF-8 バイト数。`storedBytes` とは単位が違い、置き場で' +
         '解放した量ではない——pg は TOAST 圧縮の分だけ `storedBytes` より大きく見えうる（#2074）。',
     ),
-  continuity: z.enum(['first', 'continues', 'diverged', 'unknown']).optional(),
+  continuity: z.enum(['first', 'continues', 'diverged', 'unknown', 'reseeded']).optional(),
 });
 
 export const archiveListResponseSchema = z.object({ entries: z.array(archiveEntrySchema) });
@@ -1564,6 +1567,7 @@ const archiveSessionSummarySchema = z.object({
     continues: z.number().int(),
     diverged: z.number().int(),
     unknown: z.number().int(),
+    reseeded: z.number().int(),
     absent: z.number().int(),
   }),
 });
@@ -2072,6 +2076,9 @@ export async function buildOpenApiDocument(): Promise<unknown> {
     },
     noteSilentManagers() {
       throw new Error('spec 生成専用のスタブ: 無音の担当は見張らない');
+    },
+    noteStalledAwaitingBackground() {
+      throw new Error('spec 生成専用のスタブ: 背景処理待ちの停滞は見張らない');
     },
     sweepRescueRefs() {
       throw new Error('spec 生成専用のスタブ: 退避 ref は掃かない');
