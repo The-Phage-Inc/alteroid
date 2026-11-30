@@ -79,12 +79,19 @@ function runScript(
   });
 }
 
+/** `write` の入力: 要求の1行（各ファイルの `path` と `bytes`）、改行、中身のバイト列を順に。 */
+function writeInput(files: { path: string; body: string }[]): string {
+  const head = JSON.stringify({
+    op: 'write',
+    files: files.map(({ path, body }) => ({ path, bytes: Buffer.byteLength(body, 'utf8') })),
+  });
+  return `${head}\n${files.map(({ body }) => body).join('')}`;
+}
+
 describe('子プロセスの中身（CHILD_FS_SCRIPT）の入出力', () => {
   it('write: 段を 0700 で作り、0600 で書く。既にあれば present で上書きしない。応答に自分の pid を返す', async () => {
     const file = join(dir, 'a', 'b', 'x.jsonl');
-    const first = await runScript(
-      JSON.stringify({ op: 'write', files: [{ path: file, body: 'one\n' }] }),
-    );
+    const first = await runScript(writeInput([{ path: file, body: 'one\n' }]));
     expect(first.code).toBe(0);
     const parsed = JSON.parse(first.stdout) as { results: unknown[]; pid: number };
     expect(parsed.results).toEqual([{ status: 'placed' }]);
@@ -93,9 +100,7 @@ describe('子プロセスの中身（CHILD_FS_SCRIPT）の入出力', () => {
     expect((await stat(join(dir, 'a'))).mode & 0o777).toBe(0o700);
     expect((await stat(join(dir, 'a', 'b'))).mode & 0o777).toBe(0o700);
 
-    const second = await runScript(
-      JSON.stringify({ op: 'write', files: [{ path: file, body: 'two\n' }] }),
-    );
+    const second = await runScript(writeInput([{ path: file, body: 'two\n' }]));
     expect((JSON.parse(second.stdout) as { results: unknown[] }).results).toEqual([
       { status: 'present' },
     ]);
@@ -108,14 +113,11 @@ describe('子プロセスの中身（CHILD_FS_SCRIPT）の入出力', () => {
     await symlink(target, join(dir, 'link.jsonl'));
     await writeFile(join(dir, 'plain'), 'file');
     const result = await runScript(
-      JSON.stringify({
-        op: 'write',
-        files: [
-          { path: join(dir, 'link.jsonl'), body: 'x' },
-          { path: join(dir, 'plain', 'under.jsonl'), body: 'x' },
-          { path: join(dir, 'ok.jsonl'), body: 'x' },
-        ],
-      }),
+      writeInput([
+        { path: join(dir, 'link.jsonl'), body: 'x' },
+        { path: join(dir, 'plain', 'under.jsonl'), body: 'x' },
+        { path: join(dir, 'ok.jsonl'), body: 'x' },
+      ]),
     );
     expect(result.code).toBe(0);
     const results = (JSON.parse(result.stdout) as { results: { status: string; code?: string }[] })
@@ -131,12 +133,46 @@ describe('子プロセスの中身（CHILD_FS_SCRIPT）の入出力', () => {
     for (const input of [
       'not json',
       JSON.stringify({ op: 'nope' }),
-      JSON.stringify({ op: 'write', files: [{ path: 'relative', body: 'x' }] }),
+      writeInput([{ path: 'relative', body: 'x' }]),
     ]) {
       const result = await runScript(input);
       expect(result.code).toBe(2);
       expect(result.stdout).toBe('');
     }
+  });
+
+  it('write: 中身を切り分ける境目は bytes で決まる（多バイト文字・改行を含む中身も、ファイルごとにそのまま書く）', async () => {
+    const files = [
+      { path: join(dir, 'one.jsonl'), body: '{"text":"続き🙂"}\n{"text":"二行目"}\n' },
+      { path: join(dir, 'empty.jsonl'), body: '' },
+      { path: join(dir, 'two.json'), body: '{"agentType":"worker"}' },
+    ];
+    const result = await runScript(writeInput(files));
+    expect(result.code).toBe(0);
+    for (const file of files) expect(await readFile(file.path, 'utf8')).toBe(file.body);
+  });
+
+  it('write: bytes の合計が中身の長さと合わない・bytes が無い入力は、どのファイルも書かずに終了コード 2', async () => {
+    const first = join(dir, 'first.jsonl');
+    const second = join(dir, 'second.jsonl');
+    const head = (files: unknown[]) => JSON.stringify({ op: 'write', files });
+    for (const input of [
+      // 中身が1バイト足りない
+      `${head([
+        { path: first, bytes: 2 },
+        { path: second, bytes: 2 },
+      ])}\nabc`,
+      // 中身が余る
+      `${head([{ path: first, bytes: 1 }])}\nab`,
+      // 長さを名乗らない（古い形の body を載せた要求）
+      head([{ path: first, body: 'x' }]),
+    ]) {
+      const result = await runScript(input);
+      expect(result.code).toBe(2);
+      expect(result.stdout).toBe('');
+    }
+    await expect(stat(first)).rejects.toThrow();
+    await expect(stat(second)).rejects.toThrow();
   });
 
   it('realpath と read: 実体のパス・errno の code・offset からの読み・大きさを返す', async () => {
@@ -171,6 +207,46 @@ describe('子プロセスの中身（CHILD_FS_SCRIPT）の入出力', () => {
   });
 });
 
+describe('主の生ログを1本の文字列にせずに、子の uid の子プロセスへ渡して置く', () => {
+  it('3 MiB を超える生ログでも、子の stdin への1回の書き込みは塊（1 MiB と1行）を超えず、置いた jsonl は元と同じ', async () => {
+    // 1行は 10 KiB 余り。全体は 3 MiB を超える（1本に join していれば、1回の書き込みが全体の大きさになる）
+    const seed = Array.from({ length: 320 }, (_, index) => ({
+      type: 'user',
+      uuid: `u-${String(index)}`,
+      text: `続き🙂${'あx'.repeat(5 * 1024)}`,
+    }));
+    const lines = seed.map((entry) => `${JSON.stringify(entry)}\n`);
+    const longestLine = Math.max(...lines.map((text) => text.length));
+    expect(lines.join('').length).toBeGreaterThan(3 * 1024 * 1024);
+    const writes: number[] = [];
+    const recording: typeof sameUidSpawn = (options) => {
+      const child = sameUidSpawn(options);
+      const stdin = child.stdin!;
+      const write = stdin.write.bind(stdin) as (chunk: unknown, ...rest: unknown[]) => boolean;
+      stdin.write = ((chunk: unknown, ...rest: unknown[]) => {
+        writes.push(typeof chunk === 'string' ? chunk.length : (chunk as Buffer).length);
+        return write(chunk, ...rest);
+      }) as typeof stdin.write;
+      return child;
+    };
+
+    const configDir = join(dir, 'home');
+    const result = await placeResumeMaterialAsChild(
+      configDir,
+      KEY,
+      seed,
+      [],
+      childFileWriter(recording, process.env),
+    );
+
+    expect(result.seed).toBe('placed');
+    expect(Math.max(...writes)).toBeLessThanOrEqual(1024 * 1024 + longestLine);
+    expect(
+      await readFile(join(configDir, 'projects', KEY.projectKey, `${KEY.sessionId}.jsonl`), 'utf8'),
+    ).toBe(lines.join(''));
+  });
+});
+
 describe('失敗の扱い: 子プロセスが落ちたら投げる（黙って落とさない）', () => {
   it('子プロセスが非 0 で終わる・起こせないと、writer も reader も投げる', async () => {
     const crashing = (options: Parameters<typeof sameUidSpawn>[0]) =>
@@ -180,7 +256,7 @@ describe('失敗の扱い: 子プロセスが落ちたら投げる（黙って�
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     await expect(
-      childFileWriter(crashing, process.env)([{ path: join(dir, 'x'), body: 'x' }]),
+      childFileWriter(crashing, process.env)([{ path: join(dir, 'x'), body: ['x'] }]),
     ).rejects.toThrow(/終了コード 7.*boom/);
     await expect(
       childRolloutIo(crashing, process.env).readChunk(join(dir, 'x'), 0, 1),
@@ -188,7 +264,7 @@ describe('失敗の扱い: 子プロセスが落ちたら投げる（黙って�
     const missing = () =>
       spawn(join(dir, 'no-such-binary'), [], { env: {}, stdio: ['pipe', 'pipe', 'pipe'] });
     await expect(
-      childFileWriter(missing, process.env)([{ path: join(dir, 'x'), body: 'x' }]),
+      childFileWriter(missing, process.env)([{ path: join(dir, 'x'), body: ['x'] }]),
     ).rejects.toThrow();
   });
 
