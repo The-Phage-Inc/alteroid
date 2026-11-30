@@ -165,12 +165,26 @@ export class RunnerReportEmitter {
  * 30分のまとめ配りまで届かない。親がまだ一覧に居る子は数える（親が待ちに入っているので、子も同じ待ちの内）。
  * 外すのは報告の握りの判定だけで、在り高（畳み直しの境界・`liveBackgroundTasks` の観測）は変えない: 子はまだ走っており、
  * 畳むと子ごと落ちるため。
+ * 外した子の完了を担当が起こされるのは、その一部だけ: `RunnerSession#onTaskNotification` は、外した子のうち親が
+ * 一度は一覧に載った（背景の）作業者だったものだけを起こす（`isParentGone` に加えて `wasListed`）。一度も載らなかった親は
+ * 前景の（同期の）作業者でありうるので、ここでは外しても起こさない（その残りは SubagentStop と #1554 が面倒を見る）。
+ * 起こす側は待ちから外した分より狭いので、ここの線を広げるなら向こうも見直すこと（待ちからも外れ起こされもしない子が増える）。
  */
 export function awaitedBackgroundTasks<T extends AgentLiveBackgroundTask>(
   tasks: readonly T[],
 ): readonly T[] {
-  const live = new Set(tasks.map((task) => task.id));
-  return tasks.filter((task) => task.parentTaskId === undefined || live.has(task.parentTaskId));
+  return tasks.filter(
+    (task) => task.parentTaskId === undefined || !isParentGone(task.parentTaskId, tasks),
+  );
+}
+
+/**
+ * 親の作業者が一覧に居ない。`awaitedBackgroundTasks` が待ちから外す線であり、完了で担当を起こす線
+ * （`RunnerSession#onTaskNotification`）もこれを通したうえで、親が一度は載ったことを足して狭める。
+ * 線を1つの関数に置くのは、待ちに数えたのに起こす（二重の起こし）が静かに生まれないようにするため。
+ */
+export function isParentGone(parentTaskId: string, live: readonly { id: string }[]): boolean {
+  return !live.some((task) => task.id === parentTaskId);
 }
 
 function summarizeBackgroundTasks(tasks: readonly { id: string; taskType: string }[]): string {
