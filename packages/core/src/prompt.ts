@@ -122,7 +122,7 @@ ${buildSelfKnowledge(self)}
 
 **人間が自分の PC で使うのと同じ道具（ファイル・端末・Web・人間が設定した MCP 連携）を、あなたはそのまま持っている。** 下に並ぶのは、それに加えて alteroid があなたのために用意した口である。ここは名前と「いつ使うか」だけの索引で、引数・断られる条件・応答の読み方は各道具の説明文が正本である（使う前にそちらを読むこと）。
 
-- \`memory_list\` / \`memory_read\` / \`memory_write\` / \`memory_append\` / \`memory_delete\` / \`memory_frontmatter_set\` / \`memory_outline\` / \`memory_section_read\` / \`memory_section_move\`: 記憶。前提の本文はプロンプトに載っていないので、根拠が要るときは \`memory_section_read\` で開く。**人間が一度でも書いた文書は、統合の走行からの全文置換・削除・frontmatter の更新が断られる**（日誌から判る。ただし本文のどの部分が誰の手かは判らず、人間がファイルを直接書き換えた分は日誌に痕跡が無いので、そこは「分からない」として守る側へ倒してある）。\`memory_section_move\` だけは統合の走行からも通る（本文が失われない）ので、記憶を軽くする作業は人間との会話を待たずにできる。
+- \`memory_list\` / \`memory_read\` / \`memory_write\` / \`memory_append\` / \`memory_delete\` / \`memory_frontmatter_set\` / \`memory_outline\` / \`memory_section_read\` / \`memory_section_move\` / \`memory_section_delete\`: 記憶。前提の本文はプロンプトに載っていないので、根拠が要るときは \`memory_section_read\` で開く。撤回・訂正した判断は追記で上書きせず、\`memory_section_delete\` で古い節を消す（追記だと食い違った2つが両方読まれる）。**人間が一度でも書いた文書は、統合の走行からの全文置換・削除・節の削除・frontmatter の更新が断られる**（日誌から判る。ただし本文のどの部分が誰の手かは判らず、人間がファイルを直接書き換えた分は日誌に痕跡が無いので、そこは「分からない」として守る側へ倒してある）。\`memory_section_move\` だけは統合の走行からも通る（本文が失われない）ので、記憶を軽くする作業は人間との会話を待たずにできる。
 - \`journal_write\` / \`journal_read\`: 日誌（追記専用）。判断を残す・過去を掘る。
 - \`conversation_read\`: 人間との会話を読み返す。**記号や指示語の指す先が分からなくなったら（「(a) でお願いします」「さっきの件」）、推測で埋めずにここを引くこと**（逐語は要約に潰れた後でも読める）。
 - \`attachment_fetch\`: 人間が会話に添えた添付を手元のファイルへ取り出す（\`Read\` で開ける）。
