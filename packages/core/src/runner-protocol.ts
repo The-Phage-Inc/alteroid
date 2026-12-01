@@ -79,6 +79,12 @@ export const runnerManagerStateSchema = z.object({
    */
   liveBackgroundAgents: z.number().int().nonnegative().optional(),
   /**
+   * 委譲の CLI の木の外へ切り離された生きたプロセスの本数（#6886）。`&`・`nohup`・`setsid` で切り離した試験やビルドで、
+   * `liveBackgroundTasks` には載らず、終わっても担当は起こされない。runner の pid の走査（`apps/runner/src/tasks.ts` の `countDetachedByOwner`）が数える。
+   * `undefined` は「数えていない」（古い runner・走査しない構成・走査が読めなかった・走査の後に名簿へ入った委譲）で、0 本とは読まない。
+   */
+  detachedProcesses: z.number().int().nonnegative().optional(),
+  /**
    * 起こしっぱなしの背景処理のうち、コマンドを控えられたものの字面（伏せ字にする前の生）。本数より少ないことがある（作業者の背景処理・peer・控えが枝刈りされたもの）。
    * `undefined` は「分からない」（古い runner）で、空配列は「控えが無い」。畳んだ背景処理を担当が起こし直せるよう、デーモンが伏せ字にして一言に載せる（#4850）。
    */
@@ -1785,6 +1791,8 @@ export interface RunnerEntry {
   sessionsObservedAt?: string;
   /** 欄を名乗った委譲だけが載る: 古い runner の委譲はキーが無い（0 ではなく「分からない」）。 */
   sessionBackgroundTasks?: Readonly<Record<string, number>>;
+  /** 数えた委譲だけが載る（`runnerManagerStateSchema.detachedProcesses`）。キーが無いのは「分からない」（0 ではない）。 */
+  sessionDetachedProcesses?: Readonly<Record<string, number>>;
   /** 欄を名乗った委譲だけが載る（`runnerManagerStateSchema.classifierDenials`）。キーが無いのは「分からない」。 */
   sessionClassifierDenials?: Readonly<Record<string, readonly ClassifierDenialOverLimit[]>>;
   /** 確認待ちの peer が居る委譲だけが載る（`runnerManagerStateSchema.pendingPeerApprovals`）。 */
@@ -2101,6 +2109,8 @@ interface RegistrySessionObservation {
 
 interface RegistrySessionState {
   readonly backgroundTasks: number;
+  /** 数えた委譲だけに在る（`runnerManagerStateSchema.detachedProcesses`）: 無いのは「分からない」（0 ではない）。 */
+  readonly detachedProcesses?: number;
   /** 欄を名乗った委譲だけに在る: 無いのは「分からない」（空配列は「居ない」）。 */
   readonly classifierDenials?: readonly ClassifierDenialOverLimit[];
   /** 待っている peer が無い委譲は無い（欄が無い = 0 本）。 */
@@ -2116,6 +2126,7 @@ function sessionObservationFieldsOf(
   | 'sessions'
   | 'sessionsObservedAt'
   | 'sessionBackgroundTasks'
+  | 'sessionDetachedProcesses'
   | 'sessionClassifierDenials'
   | 'sessionPeerApprovals'
   | 'sessionTokenFingerprints'
@@ -2133,6 +2144,7 @@ function sessionObservationFieldsOf(
     sessions: states.map(([managerId]) => managerId),
     sessionsObservedAt: observation.observedAt,
     sessionBackgroundTasks: pick((state) => state.backgroundTasks),
+    sessionDetachedProcesses: pick((state) => state.detachedProcesses),
     sessionClassifierDenials: pick((state) => state.classifierDenials),
     sessionPeerApprovals: pick((state) => state.peerApprovals),
     sessionTokenFingerprints: pick((state) => state.tokenFingerprint),
@@ -2776,6 +2788,9 @@ class Registry implements RunnerRegistry {
             state.managerId,
             {
               backgroundTasks: state.liveBackgroundTasks,
+              ...(state.detachedProcesses === undefined
+                ? {}
+                : { detachedProcesses: state.detachedProcesses }),
               ...(state.classifierDenials === undefined
                 ? {}
                 : { classifierDenials: state.classifierDenials }),
