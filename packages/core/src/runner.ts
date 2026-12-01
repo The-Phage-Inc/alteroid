@@ -10,7 +10,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile } from 'node:fs/promises';
 import { readRedactedTranscriptTail } from './transcript-tail.js';
 import { homedir, tmpdir } from 'node:os';
 import { basename, join as joinPath } from 'node:path';
@@ -130,6 +130,7 @@ import {
 import type { CredentialEntry, CredentialFingerprint, CredentialStore } from './credentials.js';
 import { compareCodeUnits } from './code-unit-order.js';
 import { subreapedProcess, underSubreaper } from './delegation-subreaper.js';
+import { isPidsUnderPressure } from './manager-auto-fold.js';
 import { toolFailureErrorText } from './tool-failure-error.js';
 import { relocateMcpConfigArgs } from './mcp-config-arg.js';
 import {
@@ -162,6 +163,7 @@ import {
   managerScratchDirOf,
   type BashGuardsInPrompt,
 } from './prompt.js';
+import { RunnerBackgroundTaskParents } from './runner-background-task-parents.js';
 import { RunnerCutOffWorkers, type PendingBackgroundTaskOutput } from './runner-cut-off-workers.js';
 import { readCgroupEventCounters, type CgroupEventCounters } from './runner-resources.js';
 import { RunnerSdkSession } from './runner-sdk-session.js';
@@ -264,7 +266,7 @@ import { owedWakeReopenedNudge, RunnerOwedWake } from './runner-owed-wake.js';
 import { RunnerDenialJudge } from './runner-denial-judge.js';
 import { RunnerDenialNotice } from './runner-denial-notice.js';
 import { RunnerFailureClassifier, resultTextOf } from './runner-failure-classify.js';
-import { RunnerReportEmitter, reportText } from './runner-report-emit.js';
+import { RunnerReportEmitter, isParentGone, reportText } from './runner-report-emit.js';
 import { RunnerScratchTick } from './runner-scratch-tick.js';
 import { decideAnswer } from './runner-decide-answer.js';
 import { type PendingRequest, RunnerRequestQueue } from './runner-request-queue.js';
@@ -594,6 +596,11 @@ export interface RunnerHostOptions {
   // 終わって（CLI が全部終わり、done・待ち無し・背景処理無し）これだけ経った担当の CLI の木を、回収が CLI の枝だけ撃つ側へ回す期限（ms。#5157）。
   // 既定で有効にしない: 引き取り手を挟まない構成には絞りが無く、撃つと担当の切り離したサーバーまで木ごと撃つため。試験や同一プロセスの `runner-local` は渡さない
   doneTreeReapAfterMs?: number;
+  // done のまま手が空いてこれだけ経った担当の CLI を畳み、次の入力で resume して開き直す（ms。`RunnerSession#releaseCliIfIdle`）。
+  // 器の pids が逼迫している（`isPidsUnderPressure`）周期は待たずに畳む。既定で有効にしない: 試験や同一プロセスの `runner-local` では CLI が器の pids を食い合わないため
+  idleCliReleaseAfterMs?: number;
+  // 上の判定の周期。既定は `IDLE_CLI_RELEASE_CHECK_INTERVAL_MS`。試験が短くするための口
+  idleCliReleaseCheckIntervalMs?: number;
   handOverResumeConfigDirFn?: HandOverResumeConfigDir;
   handOverMcpConfigDirFn?: HandOverResumeConfigDir;
   // 委譲の CLI の MCP 設定を置く親と、その掃き（`scratchSweep` の周期）の親。既定は `tmpdir()`。試験が本物の /tmp に触れないための口
@@ -714,11 +721,13 @@ export interface RunnerHost {
   // ownerListed は観測の内訳用（#5157）: 持ち主が名簿に居る（または鍵の付け替えの戻り待ち）ので knownTerminated に入れていない CLI の pid。撃つ判定には使わない
   // abandonedOwnerListed は knownTerminated の部分集合（#5162）: 鍵の付け替えの畳みで背景処理を畳んだ（abandonTree）か failed / lost で閉じた（#5168）pid のうち、持ち主がまだ名簿に居る（または戻り待ち）もの。回収は CLI の枝だけを撃つ
   // 例外として、終わって久しい done の担当（CLI が全部終わって doneTreeReapAfterMs 以上、待ち・背景処理無し）の pid も ownerListed から abandonedOwnerListed へ回す（#5157）。引き取り手を挟む構成だけ: 挟まないと絞りが効かず木を丸ごと撃つ。resume で CLI が起きれば守る側へ戻る
+  // owners は持ち主が名簿に居る委譲の pid（生きている CLI も終わった CLI も）→ managerId（#6886）。CLI の木の外へ切り離されたプロセスを委譲ごとに数えるためだけに使い、撃つ判定には使わない
   delegationSessionPids(): {
     live: ReadonlySet<number>;
     knownTerminated: ReadonlySet<number>;
     ownerListed: ReadonlySet<number>;
     abandonedOwnerListed: ReadonlySet<number>;
+    owners: ReadonlyMap<number, string>;
   };
   // 所有者の記録（pid → managerId）の件数。上限で忘れた累計は runner を起こしてからの数（#5157）
   delegationPidOwnerRecords(): { remembered: number; cap: number; forgottenTotal: number };
@@ -726,6 +735,11 @@ export interface RunnerHost {
 
 // 無限には覚えない: 長時間走る runner のメモリが際限なく育つため。忘れた分は所有者不明として knownTerminated に入れず、撃たない側へ倒れる
 const PID_OWNER_MANAGER_ID_CAP = 4096;
+
+// 回収の掃除（`RECLAIM_SWEEP_INTERVAL_MS`）より粗くてよい: 畳む判定は分の単位の期限で、毎回 pids を読み直すため
+const IDLE_CLI_RELEASE_CHECK_INTERVAL_MS = 60_000;
+// 畳んだ CLI の生ログの写しの置き場の頭（`RunnerSession#copyTranscriptInResumeConfigDir`）
+const RELEASED_TRANSCRIPT_DIR_PREFIX = 'alteroid-released-transcript-';
 
 // 添付を置く間に畳みの片付けが重なったときの、置き直しを含めた試行の上限（`#placeAttachmentInput`）
 const ATTACHMENT_PLACE_ATTEMPTS = 3;
@@ -891,6 +905,8 @@ class Host implements RunnerHost {
   #leaseWatcher: ReturnType<typeof setInterval> | null = null;
   #rescueTimer: ReturnType<typeof setInterval> | null = null;
   #scratchTimer: ReturnType<typeof setInterval> | null = null;
+  #idleCliReleaseTimer: ReturnType<typeof setInterval> | null = null;
+  #idleCliReleaseRunning = false;
   readonly #scratchAbort = new AbortController();
   readonly #knownManagerIds = new Set<string>();
   // 担当ごとに受け入れた lease の最大の世代。セッションが閉じても消さない: 世代の確かめはセッション単位で、閉じると古い世代の起こし直しが素通しになるため（#5507）
@@ -1052,6 +1068,15 @@ class Host implements RunnerHost {
       watcher.unref?.();
       this.#leaseWatcher = watcher;
     }
+    const idleCliReleaseAfterMs = options.idleCliReleaseAfterMs;
+    if (idleCliReleaseAfterMs !== undefined) {
+      const timer = setInterval(
+        () => void this.#releaseIdleClis(idleCliReleaseAfterMs),
+        options.idleCliReleaseCheckIntervalMs ?? IDLE_CLI_RELEASE_CHECK_INTERVAL_MS,
+      );
+      timer.unref?.();
+      this.#idleCliReleaseTimer = timer;
+    }
     this.#profile =
       options.profile === undefined
         ? undefined
@@ -1125,6 +1150,26 @@ class Host implements RunnerHost {
     this.#lastDaemonContact = Date.now();
   }
 
+  // 投げない: タイマーから `void` で呼ぶので、投げると unhandled rejection で runner ごと落ちるため
+  async #releaseIdleClis(afterMs: number): Promise<void> {
+    // 重ねない: pids の読みが遅い器では前の回が終わる前に次が来るため
+    if (this.#idleCliReleaseRunning || this.#shuttingDown) return;
+    this.#idleCliReleaseRunning = true;
+    try {
+      const pids = await this.#readPids?.().catch(() => undefined);
+      // 逼迫している器では待たない: 手の空いた CLI を残したまま、走っている担当の fork が断られて落ちるため
+      const effectiveAfterMs = pids !== undefined && isPidsUnderPressure(pids) ? 0 : afterMs;
+      const now = Date.now();
+      for (const session of [...this.#sessions.values()]) {
+        session.releaseCliIfIdle(now, effectiveAfterMs);
+      }
+    } catch {
+      // 次の周期で取り戻す
+    } finally {
+      this.#idleCliReleaseRunning = false;
+    }
+  }
+
   // 本数は「手を動かしている担当」だけを数える（ターン中・返事待ち・背景処理が残っている）: 手が空いた done の担当まで数えると、
   // 知らせを読む担当が「pids を分け合っている相手」を多く見積もり、自分の分を軽く見るため
   async #pidsPressureReading(): Promise<PidsPressureReading | undefined> {
@@ -1157,6 +1202,7 @@ class Host implements RunnerHost {
     knownTerminated: ReadonlySet<number>;
     ownerListed: ReadonlySet<number>;
     abandonedOwnerListed: ReadonlySet<number>;
+    owners: ReadonlyMap<number, string>;
   } {
     // 内部の集合への参照を渡さない: 渡した後に書き換えられないという前提が呼び出し側の実装に依存するため（写しを返す）
     const knownTerminated = new Set<number>();
@@ -1202,11 +1248,17 @@ class Host implements RunnerHost {
       if (ownerIsListed && this.#abandonedDelegationPids.has(pid)) abandonedOwnerListed.add(pid);
       knownTerminated.add(pid);
     }
+    // 戻り待ち（`#awaitingReturn`）は入れない: 名簿（`list()`）に居ない委譲の本数は、デーモンへ運ぶ口が無いため
+    const owners = new Map<number, string>();
+    for (const [pid, managerId] of this.#pidOwnerManagerId) {
+      if (this.#sessions.has(managerId)) owners.set(pid, managerId);
+    }
     return {
       live: new Set(this.#liveDelegationPids),
       knownTerminated,
       ownerListed,
       abandonedOwnerListed,
+      owners,
     };
   }
 
@@ -2373,6 +2425,8 @@ class Host implements RunnerHost {
     this.#rescueTimer = null;
     if (this.#scratchTimer !== null) clearInterval(this.#scratchTimer);
     this.#scratchTimer = null;
+    if (this.#idleCliReleaseTimer !== null) clearInterval(this.#idleCliReleaseTimer);
+    this.#idleCliReleaseTimer = null;
     if (this.#codexAuthTimer !== null) clearInterval(this.#codexAuthTimer);
     this.#codexAuthTimer = null;
     if (this.#creditsReopenTimer !== null) clearTimeout(this.#creditsReopenTimer);
@@ -2706,6 +2760,18 @@ class RunnerSession {
   /** 鍵の回転で入力を閉じる前に、resume の一時ディレクトリから読んだ生ログ。`#reopenForTokenRotation` が受け取って消す。 */
   #rotationSeed: unknown[] | undefined;
   /**
+   * 手が空いた done の担当の CLI を畳む段階（`releaseCliIfIdle`）。`closing` は境界で入力を閉じる意図、`released` は CLI が終わって次の入力を待っている状態。
+   * 名簿（`#sessions`）からは外さない: 外すと回収が持ち主の居ない木として担当の切り離したサーバーまで撃ち、デーモンには `closed` が届いて担当が終わったように見えるため。
+   */
+  #idleRelease: 'none' | 'closing' | 'released' | 'reopening' = 'none';
+  /** 生ログを写せずに畳むのを見送った担当。以後は畳まない: 毎周期試して同じ note を出し続けないため。 */
+  #idleReleaseRefused = false;
+  /**
+   * 畳んだ CLI の生ログの写し（runner だけが読める置き場）。resume の一時ディレクトリの生ログは CLI が終わると SDK が消すので、畳む前に写す。
+   * 中身を持ち続けない: 長く手が空く担当ほど溜まり、CLI を畳んで空けた分をメモリで食うため。開き直すときに読み、畳み終えたら消す。
+   */
+  #releasedTranscriptCopy: { dir: string; path: string } | undefined;
+  /**
    * 鍵の回転の後も回転前の鍵で走っている間に、作業者が利用上限で落ちた印（#5046）。
    * 境界で新しい鍵へ開き直したとき、続きを促す一言を入れるために使う: 入れないと、知らせに従ってターンを終えた担当が、開き直した後に誰にも起こされず止まるため。
    */
@@ -2796,6 +2862,7 @@ class RunnerSession {
   readonly #toolUseIdByTaskId = new Map<string, string>();
 
   readonly #cutOffWorkers = new RunnerCutOffWorkers();
+  readonly #backgroundTaskParents = new RunnerBackgroundTaskParents();
   readonly #stopState = new RunnerSubagentStopState();
   readonly #turnTally = new RunnerTurnTally();
   readonly #owedWake = new RunnerOwedWake();
@@ -3028,6 +3095,8 @@ class RunnerSession {
     );
     this.#sdkSession.setStatus('running');
     this.#sdkSession.wakeInput();
+    // 手が空いて CLI を畳んでいた担当は、ここで開き直す（背景処理の完了・peer の知らせもこの口を通る）
+    this.#reopenAfterIdleRelease();
   }
 
   // 返事の宛先を推測しない（`requestId` で指す）: 取り違えは拒否を承認に変えるため
@@ -3297,6 +3366,8 @@ class RunnerSession {
     await this.#sdkSession.reader?.catch(() => undefined);
     // 止まる前に全文を返す: runner のディスクは器と一緒に消え、渡し損ねると manager_id から生ログへ降りる経路が切れるため
     await this.#shipArchive();
+    // 送った後に消す: 手が空いて CLI を畳んでいた担当の生ログは、この写しにしか残っていないため
+    this.#dropReleasedTranscriptCopy();
     // `this.#status` ではなく `statusAtStop` を渡す: `#settleAll` が確認を解いた後の `#status` は報告の意味が変わるため
     await this.#flushUnreported(reason, statusAtStop);
     // 例外を投げない（`.catch()` を添える）: 観測1回の失敗で畳みそのものを巻き添えにしないため
@@ -3410,6 +3481,129 @@ class RunnerSession {
     if (this.#sdkSession.query === null) return;
     this.#sdkSession.requestTokenRecycle(claudeKeyChanged);
     this.#sdkSession.wakeInput();
+  }
+
+  /**
+   * done のまま手が空いて `afterMs` 以上経った担当の CLI を、ターンの境界で畳む。畳む意図を立てたら true。次の入力（`push()`）で resume して開き直す。
+   * 手の空いた担当の CLI は次の入力を待って生き続け、その木（CLI 本体・MCP サーバー・時間切れで背景に回った Bash・切り離した試験やサーバー）は
+   * 回収から生きた委譲として守られる。担当が名簿に居る限り器の pids を占め続け、#5157 の期限（CLI が終わってから数える）も始まらないため。
+   * 背景処理・peer・確認待ちの在る担当は畳まない: 完了の知らせを受け取る CLI が居なくなるため。
+   */
+  releaseCliIfIdle(now: number, afterMs: number): boolean {
+    if (this.#idleRelease !== 'none' || this.#idleReleaseRefused) return false;
+    if (this.#sdkSession.query === null) return false;
+    const since = this.#sdkSession.doneSince;
+    if (since === undefined || now - since < afterMs) return false;
+    if (!this.#atIdleReleaseBoundary()) return false;
+    this.#idleRelease = 'closing';
+    this.#sdkSession.wakeInput();
+    return true;
+  }
+
+  // 鍵の回転を待っている回は畳まない: 回転が境界で開き直すので、ここで畳むと開き直しの経路が2つ重なるため
+  #atIdleReleaseBoundary(): boolean {
+    return (
+      !this.#sdkSession.stopped &&
+      !this.#sdkSession.wantsTokenRecycle &&
+      this.#sdkSession.status === 'done' &&
+      this.#atTokenRecycleBoundary() &&
+      (this.#peerBroker?.backgroundTasks().length ?? 0) === 0 &&
+      (this.#peerBroker?.pendingApprovals().length ?? 0) === 0 &&
+      this.#peerNotices.length === 0
+    );
+  }
+
+  // `#read` から呼ぶ（CLI は終わっている）。名簿には残したまま、次の入力を待つ
+  #completeIdleRelease(): void {
+    this.#sdkSession.teardownForRecreate();
+    this.#idleRelease = 'released';
+    const copy = this.#releasedTranscriptCopy;
+    // 生ログの読み手（`transcript()`・`#shipArchive`）を写しへ向ける: 元の置き場は SDK が消したため
+    if (copy !== undefined) this.#sdkSession.setTranscriptPath(copy.path);
+    this.#note(
+      'done のまま手が空いた CLI を畳んだ（器の pids を空けるため）。会話は残っていて、次の入力で resume して開き直す。',
+    );
+    // 閉じる間に入力が届いていれば（`push()` が `running` にする）、待たずに開き直す
+    if (this.#sdkSession.status === 'running') this.#reopenAfterIdleRelease();
+  }
+
+  #reopenAfterIdleRelease(): void {
+    if (this.#idleRelease !== 'released') return;
+    this.#idleRelease = 'reopening';
+    void this.#takeReleasedTranscriptSeed()
+      .then((seed) => {
+        this.#idleRelease = 'none';
+        if (this.#sdkSession.stopped) return;
+        const sessionId = this.#resumeState.sessionId;
+        if (sessionId !== undefined) this.#resumeState.beginRotationResume(sessionId, seed);
+        this.#open(sessionId);
+      })
+      // 投げたまま捨てない: unhandled rejection は runner ごと落とし、入力を積んだ担当が黙って止まるため
+      .catch((error: unknown) => {
+        this.#idleRelease = 'none';
+        void this.#finish(
+          'failed',
+          `手が空いて畳んだ CLI を開き直せなかった: ${reasonOf(error)}`,
+        ).catch(() => undefined);
+      });
+  }
+
+  // 写せない回は畳まない: 写しが無いまま畳むと、resume の一時ディレクトリが消えて会話を見つけられずに開き直すため
+  async #copyTranscriptInResumeConfigDir(): Promise<
+    | { kind: 'not-needed' }
+    | { kind: 'copied'; copy: { dir: string; path: string } }
+    | { kind: 'failed' }
+  > {
+    const path = this.#sdkSession.transcriptPath;
+    const sessionId = this.#resumeState.sessionId;
+    if (path === undefined || sessionId === undefined) return { kind: 'not-needed' };
+    if (sessionIdInSdkResumeConfigDir(path) !== sessionId) return { kind: 'not-needed' };
+    let dir: string | undefined;
+    try {
+      dir = await mkdtemp(joinPath(tmpdir(), RELEASED_TRANSCRIPT_DIR_PREFIX));
+      const copyPath = joinPath(dir, basename(path));
+      await copyFile(path, copyPath);
+      return { kind: 'copied', copy: { dir, path: copyPath } };
+    } catch (error) {
+      if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
+      this.#note(
+        `手が空いた CLI を畳まなかった: resume の一時ディレクトリの生ログ（${path}）を写せなかった（このセッションでは以後畳まない）: ${reasonOf(error)}`,
+      );
+      return { kind: 'failed' };
+    }
+  }
+
+  // 読み終えたら写しを消す: 開き直した CLI が自分の生ログを書くので、写しを持ち続ける理由が無いため
+  async #takeReleasedTranscriptSeed(): Promise<unknown[] | undefined> {
+    const copy = this.#releasedTranscriptCopy;
+    if (copy === undefined) return undefined;
+    try {
+      const entries = parseTranscriptEntries(await readFile(copy.path, 'utf8'));
+      if (entries === undefined) {
+        this.#note(
+          `手が空いて畳んだ CLI を開き直す前に、生ログの写し（${copy.path}）を読み切れなかった（空か、読めない行が在る）。材料なしで開き直す。`,
+        );
+      }
+      return entries;
+    } catch (error) {
+      this.#note(
+        `手が空いて畳んだ CLI を開き直す前に、生ログの写し（${copy.path}）を読めなかった。材料なしで開き直す: ${reasonOf(error)}`,
+      );
+      return undefined;
+    } finally {
+      this.#dropReleasedTranscriptCopy();
+    }
+  }
+
+  #dropReleasedTranscriptCopy(): void {
+    const copy = this.#releasedTranscriptCopy;
+    this.#releasedTranscriptCopy = undefined;
+    if (copy === undefined) return;
+    try {
+      rmSync(copy.dir, { recursive: true, force: true });
+    } catch {
+      // 消せなかった写しは器と一緒に消える。ここで投げると畳み・開き直しが途中で止まる
+    }
   }
 
   #open(resume?: string): void {
@@ -4236,6 +4430,31 @@ class RunnerSession {
         this.#rotationSeed = await this.#readTranscriptInResumeConfigDir();
         return;
       }
+      if (this.#idleRelease === 'closing') {
+        // 意図を立てた後に入力・確認・背景処理・鍵の回転が来ていたら畳まない（次の周期でまた判定する）
+        if (!this.#atIdleReleaseBoundary()) {
+          this.#idleRelease = 'none';
+        } else if (this.#contextUsagePending > 0) {
+          await this.#whenContextUsageIdle();
+          continue;
+        } else {
+          const copied = await this.#copyTranscriptInResumeConfigDir();
+          if (copied.kind === 'failed') {
+            this.#idleReleaseRefused = true;
+            this.#idleRelease = 'none';
+            continue;
+          }
+          if (copied.kind === 'copied') this.#releasedTranscriptCopy = copied.copy;
+          // 写す間に入力が来ていたら畳まずに続ける
+          if (!this.#atIdleReleaseBoundary()) {
+            this.#dropReleasedTranscriptCopy();
+            this.#idleRelease = 'none';
+            continue;
+          }
+          this.#sdkSession.markEndedForIdleRelease();
+          return;
+        }
+      }
       await this.#sdkSession.waitForInput();
     }
   }
@@ -4267,6 +4486,10 @@ class RunnerSession {
           return;
         }
         this.#reopenForTokenRotation(sessionId);
+        return;
+      }
+      if (this.#sdkSession.takeEndedForIdleRelease()) {
+        this.#completeIdleRelease();
         return;
       }
       const closed = 'セッションが開かないまま閉じた';
@@ -4312,6 +4535,8 @@ class RunnerSession {
   #reopenForTokenRotation(sessionId: string): void {
     const seed = this.#rotationSeed;
     this.#rotationSeed = undefined;
+    // 回転が先に境界を取った: 立てていた畳む意図は、開き直した新しい CLI で次の周期に判定し直す
+    this.#idleRelease = 'none';
     this.#sdkSession.teardownForRecreate();
     this.#resumeState.beginRotationResume(sessionId, seed);
     this.#emit({
@@ -4435,6 +4660,8 @@ class RunnerSession {
       case 'background_tasks': {
         // 借りの帳面は差し替える前の一覧と比べる（消えた分が借り）。在り高そのものは差分計算をしない（REPLACE 意味論）
         this.#owedWake.noteLiveSet(event.tasks);
+        // 親を控える: 完了の知らせに親は載らず、完了した子は一覧から外れるため（`#onTaskNotification` が引く）
+        this.#backgroundTaskParents.noteLiveSet(event.tasks);
         this.#sdkSession.replaceLiveBackgroundTasks(event.tasks);
         // 起こしを `'result'` の枝だけに任せない: 背景処理の完了は新しい入力を伴わない単独のイベントとしてターンの外で届きうるため
         //    [sdk-verbatim SDKBackgroundTasksChangedMessage]
@@ -4766,14 +4993,38 @@ class RunnerSession {
 
     if (taskId !== undefined) {
       const owner = this.#stopState.backgroundTaskOwner(taskId);
-      if (owner !== undefined && owner !== '' && this.#cutOffWorkers.isCutOff(owner)) {
+      const ownerId = owner !== undefined && owner !== '' ? owner : undefined;
+      const outputFile = typeof event.outputFile === 'string' ? event.outputFile : null;
+      if (ownerId !== undefined && this.#cutOffWorkers.isCutOff(ownerId)) {
         this.#cutOffWorkers.recordPendingBackgroundTaskOutput({
-          agentId: owner,
+          agentId: ownerId,
           taskId,
           command: this.#stopState.backgroundTaskCommand(taskId),
-          outputFile: typeof event.outputFile === 'string' ? event.outputFile : null,
+          outputFile,
         });
         this.#wakeForFinishedBackgroundTaskOutputs();
+      } else {
+        // 打ち切りの枝を先に見る: 打ち切った作業者の分は #1554 の文面（再開の案内つき）で起こす既存の挙動を変えないため。
+        // 起こす線は `awaitedBackgroundTasks` が待ちから外す線より狭い: 待ちから外した子（`isParentGone`）のうち、
+        // 親が一度は一覧に載った背景の作業者だったもの（`wasListed`）だけ起こす。待ちに数えている間は起こさない
+        // （親が一覧に居れば完了は生きている作業者に届き、担当は待ちの側で起きる）。一度も載らなかった親は前景の
+        // （同期の）作業者でありうる: 生きているのに「終わった」と言って起こすと誤りで、その残りは SubagentStop と #1554 が見る。
+        // 控えが無い（担当自身の背景処理・控えより前のもの）なら起こさない: それは CLI が担当を起こす側で、二重に起こさないため。
+        const parentTaskId = this.#backgroundTaskParents.parentOf(taskId);
+        if (
+          parentTaskId !== undefined &&
+          this.#backgroundTaskParents.wasListed(parentTaskId) &&
+          isParentGone(parentTaskId, this.#sdkSession.liveBackgroundTasks)
+        ) {
+          this.#cutOffWorkers.recordPendingBackgroundTaskOutput({
+            agentId: ownerId ?? parentTaskId,
+            taskId,
+            command: this.#stopState.backgroundTaskCommand(taskId),
+            outputFile,
+            reason: 'worker_finished',
+          });
+          this.#wakeForFinishedBackgroundTaskOutputs();
+        }
       }
     }
   }
@@ -4906,12 +5157,33 @@ class RunnerSession {
   // `waiting_human` では起こさない（`done` のときだけ）: `push()` が状態を `running` へ戻し、確認待ちが残ったまま「確認待ちではない」と名乗って `answer()` の宛先との対応が崩れるため
   #wakeForFinishedBackgroundTaskOutputs(): void {
     if (this.#sdkSession.stopped || this.#sdkSession.status !== 'done') return;
-    const body = this.#drainFinishedBackgroundTaskOutputs();
-    if (body === null) return;
-    this.#note('打ち切った作業者の背景処理の完了で、止まっていたマネージャーを起こした（#1554）');
+    const drained = this.#drainFinishedBackgroundTaskOutputs();
+    if (drained === null) return;
+    const { body, hasCutOff, hasWorkerFinished } = drained;
+    // 理由ごとに頭を書き分ける。打ち切りだけのときは、日誌・push とも #1554 の文面のまま（1文字も変えない）
+    if (!hasWorkerFinished) {
+      this.#note('打ち切った作業者の背景処理の完了で、止まっていたマネージャーを起こした（#1554）');
+      this.push(
+        'alteroid が自動で送った知らせである（#1554）。作業者は打ち切られていて、' +
+          `自分では再開しない。\n\n${body}`,
+      );
+      return;
+    }
+    if (!hasCutOff) {
+      this.#note('終わった作業者が残した背景処理の完了で、止まっていたマネージャーを起こした');
+      this.push(
+        'alteroid が自動で送った知らせである。この背景処理を起こした作業者は既に終わっていて、' +
+          `完了の知らせを受け取る者が居ない。\n\n${body}`,
+      );
+      return;
+    }
+    this.#note(
+      '打ち切った作業者と終わった作業者の背景処理の完了で、止まっていたマネージャーを起こした（#1554）',
+    );
     this.push(
-      'alteroid が自動で送った知らせである（#1554）。作業者は打ち切られていて、' +
-        `自分では再開しない。\n\n${body}`,
+      'alteroid が自動で送った知らせである（#1554）。背景処理が終わった。打ち切られた作業者の分は、' +
+        '作業者が自分では再開しない。終わった作業者の分は、この背景処理を起こした作業者が既に終わっていて、' +
+        `完了の知らせを受け取る者が居ない。\n\n${body}`,
     );
   }
 
@@ -5003,6 +5275,7 @@ class RunnerSession {
     this.#sdkSession.closeQuery();
     this.#sdkSession.setStatus(status);
     await this.#shipArchive();
+    this.#dropReleasedTranscriptCopy();
     // `#shipArchive()` の後に置く: この報告を読んだクローンがすぐ `manager_transcript` で裏を取れるようにするため
     await this.#flushUnreported(reason, status);
     // `closed` を emit する前に runner が自分で取って運ぶ: デーモンが `closed` を受けてから問い合わせると `#onClosed()` でセッションが消えていて空振りするため
@@ -5785,7 +6058,7 @@ class RunnerSession {
     const pending = this.#drainPendingCutOffNotifications();
     if (pending !== null) parts.push(pending);
     const finished = this.#drainFinishedBackgroundTaskOutputs();
-    if (finished !== null) parts.push(finished);
+    if (finished !== null) parts.push(finished.body);
     return parts.length === 0 ? null : parts.join('\n\n');
   }
 
@@ -5808,26 +6081,45 @@ class RunnerSession {
     );
   }
 
-  #drainFinishedBackgroundTaskOutputs(): string | null {
+  // 打ち切りの分の行・日誌は #1554 のまま、終わった作業者の分だけ別の形で書く（`reason` で分ける）
+  // 終わった作業者の分には「待たずに続きを進めよ」を添える: 担当は完了の知らせを待ってターンを閉じており、
+  // 任意に読めと言うと「待つだけ」へ戻るため（`owedWakeReopenedNudge` と同じ理由）
+  #drainFinishedBackgroundTaskOutputs(): {
+    body: string;
+    hasCutOff: boolean;
+    hasWorkerFinished: boolean;
+  } | null {
     const items = this.#cutOffWorkers.drainPendingBackgroundTaskOutputs();
     if (items.length === 0) return null;
+    const outputOf = (item: PendingBackgroundTaskOutput): string =>
+      item.outputFile === null ? '取れなかった' : ` ${item.outputFile}`;
     const describe = (item: PendingBackgroundTaskOutput): string =>
       `agent_id=${item.agentId} が残した背景処理（id=${item.taskId}` +
       `${item.command === undefined ? '' : `・command=${item.command}`}）`;
-    for (const item of items) {
+    const lines = items.map((item) => {
+      if (item.reason === 'worker_finished') {
+        this.#note(
+          `終わった作業者の背景処理が終わった: ${describe(item)}が完了した。出力は${outputOf(item)}`,
+        );
+        return (
+          `⚠️ 終わった作業者の背景処理: id=${item.taskId}${item.command === undefined ? '' : ` command=${item.command}`} が終わった。` +
+          `出力は${outputOf(item)}。 ${this.#resumeGuidance(item.agentId)}`
+        );
+      }
       this.#note(
-        `打ち切った作業者の背景処理が終わった（#1554）: ${describe(item)}が完了した。` +
-          `出力は${item.outputFile === null ? '取れなかった' : ` ${item.outputFile}`}`,
+        `打ち切った作業者の背景処理が終わった（#1554）: ${describe(item)}が完了した。出力は${outputOf(item)}`,
+      );
+      return `⚠️ ${describe(item)}が終わった。出力は${outputOf(item)}。 ${this.#resumeGuidance(item.agentId)}`;
+    });
+    const hasWorkerFinished = items.some((item) => item.reason === 'worker_finished');
+    const hasCutOff = items.some((item) => item.reason !== 'worker_finished');
+    if (hasWorkerFinished) {
+      lines.push(
+        '「終わった作業者の背景処理」の項は、待たずに出力を読み、' +
+          '続き（結果の確認・報告で約束したこと）を進めること。完了の知らせは他に来ない。',
       );
     }
-    return items
-      .map(
-        (item) =>
-          `⚠️ ${describe(item)}が終わった。出力は` +
-          `${item.outputFile === null ? '取れなかった' : ` ${item.outputFile}`}。 ` +
-          this.#resumeGuidance(item.agentId),
-      )
-      .join('\n\n');
+    return { body: lines.join('\n\n'), hasCutOff, hasWorkerFinished };
   }
 
   // フックの `agent_id` どうしで結ばない: `Task` の `PostToolUse` はマネージャー側で発火するので `agent_id` が付かないため（`tool_response.agentId` と `SubagentStop` の `agent_id` で結ぶ）

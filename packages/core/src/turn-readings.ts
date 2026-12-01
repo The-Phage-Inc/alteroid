@@ -28,6 +28,8 @@ export const READING = {
   usageStopped: '枠で止まった委譲',
   runnerVanished: '宛先の消えた委譲',
   silentTurn: '黙っている委譲',
+  detachedProcesses: '切り離したプロセスが残る委譲',
+  backgroundWhileDone: '背景処理を残した done の委譲',
   queue: '待ち行列',
   intake: '取り込み',
   report: '報告',
@@ -110,12 +112,30 @@ export const RUNNER_VANISHED_READING =
   '——絞りでは切り出せない（`status` の値ではない）。' +
   '中身は `manager_report <managerId>` で読める。';
 
+/** done のまま切り離したプロセスを残している委譲の断りのうち、数えているものと打つ手（#6886）。 */
+export const DETACHED_PROCESSES_READING =
+  '`done` の委譲のうち、担当の CLI の木の外へ切り離された生きたプロセス（`&`・`nohup`・`setsid` で起こした試験・ビルド・サーバーなど）を' +
+  '1本以上残しているものを数えている（runner が器のプロセスを走査して数える。少し古いことがある）。' +
+  'これは背景処理の一覧に載らないので、終わっても担当は起こされない——「済んだら続きを進める」と報告して閉じた担当は、' +
+  'そのまま止まっている。開発用サーバーのように担当が意図して残したものとは見分けられない。' +
+  'デーモンは起こし直しも停止もしない——`manager_list` の各行に付く注記（⚠ 切り離したプロセスが残っている）で委譲を名指しし、' +
+  '`manager_report <managerId>` で最後の報告を確かめ、続きを約束したまま止まっているなら `manager_send` で促すこと。' +
+  '本数を数えられない構成・古い runner の委譲は数えない（0 本とは読まない）。絞りでは切り出せない（`status` の値ではない）。';
+
+/** done のまま背景処理を残している委譲の断りのうち、数えているものと打つ手（#6887）。 */
+export const BACKGROUND_WHILE_DONE_READING =
+  '`done` の委譲のうち、背景処理の完了待ち（「背景処理待ち」の区分）に入っていないのに、runner がその担当の背景処理（`run_in_background` の Bash・背景の作業者・peer のターン）を1本以上観測しているものを数えている（10秒ごとの観測を読むので少し古いことがある）。' +
+  '担当の待ちに数えていない背景処理（親の作業者が先に終わった子など）は、終わっても担当を起こすとは限らない——「済んだら続きを進める」と報告して閉じた担当は、そのまま止まっていることがある。開発用サーバーのように担当が意図して残したものとは見分けられない。' +
+  'デーモンは起こし直しも停止もしない——`manager_list` の各行に付く注記（⚠ 背景処理を残している）で委譲を名指しし、`manager_report <managerId>` で最後の報告を確かめ、続きを約束したまま止まっているなら `manager_send` で促すこと。' +
+  '60分以上動きが無ければ「黙っている」の側にも数える。' +
+  '本数を観測できない委譲は数えない（0 本とは読まない）。絞りでは切り出せない（`status` の値ではない）。';
+
 /** 黙っている委譲の断りのうち、数えているものと打つ手（#6883）。 */
 export const SILENT_TURN_READING =
-  '担当の手番（`running`、または背景処理の完了待ちで閉じた `done`）のまま、' +
+  '担当の手番（`running`、背景処理の完了待ちで閉じた `done`、または背景処理か切り離したプロセスを残したまま閉じた `done`）のまま、' +
   '報告も動き（担当と作業者の道具の出来事・ターンの始まり）も長く無い委譲（長さは「いまの全体」の行が名乗る）を、止まり方を問わず数えている' +
   '（担当の固まり・器だけの消失・知らせの欠落・器の入れ替えのどれでも立つ）。' +
-  '返事待ち・ただの `done`（報告して手が空いた）は、あなたの手番なので数えない。' +
+  '返事待ち・走りかけの処理を残していないただの `done`（報告して手が空いた）は、あなたの手番なので数えない。' +
   'デーモンを起こし直した直後は、見始めた時刻から数え直す（それより前の動きは分からない）。' +
   'デーモンは起こし直しも停止もしない——打つ手は止まり方で変わるので、' +
   '`manager_list` の各行に付く注記（⚠ 黙っている）で委譲を名指しし、`manager_report <managerId>` で確かめてから決めること。' +
@@ -123,7 +143,13 @@ export const SILENT_TURN_READING =
 
 /** 待ち行列の先頭の行の読み方。 */
 export const TASK_QUEUE_HEAD_GUIDE =
-  '（先頭が先にやるもの。並べ替えは task_move、取りやめ・完了は task_set_status、全部は task_list）';
+  '（先頭が先にやるもの。並べ替えは task_move、取りやめ・完了は task_set_status、全部は task_list）' +
+  '\n「待つ相手の居ない waiting」の行は、waiting の task のうち、走っている委譲（背景処理待ちの保留・報告由来の done の猶予 30 分の内を含む）も、' +
+  '答えの無い問い（その task か起点の会話に結び付いたもの）も無いものである。waiting は委譲か人間の返事を待っている状態なので、待つ相手の居ない waiting は誰も動かさない。' +
+  '器は状態を動かさず、見回りも戻さない（クローンが置いた waiting は、委譲が終わった後でも戻らない）。日誌の文は、その task を最後に waiting にしたときの記録で、器は読み取らず逐語で出している。' +
+  '戻す（`task_set_status` で needs_decision / queued）・委譲や `ask_human` で相手を作る・閉じるのどれにするかはあなたが決める。' +
+  '古さでは絞っておらず、全件を数える（行は文字数の予算で先頭から出す）。' +
+  '「判定できなかった」は委譲か承認待ちを読み切れなかった回で、0 件という意味ではない。';
 
 /** 人間の発言を task として積んだときの、その後の扱い。 */
 export const TASK_INTAKE_GUIDE =
@@ -191,7 +217,7 @@ export const SELF_INITIATIVE_INSTRUCTIONS = `記憶にある目的と、いま�
 - 先頭が古い・重複している・もう要らない自分の task なら、理由を書いて \`task_set_status\` で cancelled（済んでいれば done）にして次へ進む。溜まっているときは \`task_set_status_many\`（\`origin\` と \`until\` で絞る。既定は試算）でまとめて閉じてよい。
 - 走っている仕事の様子が気になるなら \`manager_list\` で見て、必要なら \`manager_send\` で追う。
 - 人間に確かめたいことができたら \`ask_human\` に積む（人間が居なくても、そこで止まるのはその件だけである）。
-- この tick は、動ける仕事（待ち行列の queued / needs_decision）があるときと、1日1回の点検のときだけ届く。来ない間も、人間・報告・timer の合図は通常どおり届く。
+- この tick は、待ち行列の状態にかかわらず間隔ごとに毎回届く。動ける仕事が無く、返事待ちばかりのときも、記憶にある目的から次の打ち手を考える機会である。
 - **何もしないという結論でよい。** そのときは何もせず「今回は動かない」とだけ答えよ。無理に仕事を作らないこと。
 - ただし、動いている委譲が無い器があるなら、なぜ空いているのかを先に確かめること。
 - いまの全体（situation）の本数・内訳で足りるなら \`manager_list\` / \`runner_list\` は引かない。内訳が要るときだけ引く。
@@ -236,6 +262,16 @@ export const TURN_READING_ENTRIES: readonly { name: ReadingName; where: string; 
     name: READING.silentTurn,
     where: '「いまの全体」の、担当の手番のまま黙っている委譲の断り',
     text: SILENT_TURN_READING,
+  },
+  {
+    name: READING.detachedProcesses,
+    where: '「いまの全体」の、done のまま切り離したプロセスを残している委譲の断り',
+    text: DETACHED_PROCESSES_READING,
+  },
+  {
+    name: READING.backgroundWhileDone,
+    where: '「いまの全体」の、done のまま背景処理を残している委譲の断り',
+    text: BACKGROUND_WHILE_DONE_READING,
   },
   {
     name: READING.queue,

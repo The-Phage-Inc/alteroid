@@ -21,6 +21,10 @@ interface FakeSession {
   restart(sessionId: string): Promise<void>;
   close(): void;
   ask(toolName: string, input: Record<string, unknown>): void;
+  /** 担当へ届いた入力（最初の依頼 + alteroid が `push` したもの）。 */
+  inputs: string[];
+  /** 背景処理の完了の知らせ（`task_notification`）を流す。 */
+  notify(taskId: string, options?: { outputFile?: string }): Promise<void>;
 }
 
 function fakeSdk(): { fn: typeof sdkQuery; sessions: FakeSession[] } {
@@ -34,7 +38,25 @@ function fakeSdk(): { fn: typeof sdkQuery; sessions: FakeSession[] } {
       else buffered.push(message);
     };
 
+    const inputs: string[] = [];
+
     sessions.push({
+      inputs,
+      async notify(taskId, notifyOptions = {}) {
+        push({
+          type: 'system',
+          subtype: 'task_notification',
+          task_id: taskId,
+          status: 'completed',
+          summary: '完了',
+          ...(notifyOptions.outputFile === undefined
+            ? {}
+            : { output_file: notifyOptions.outputFile }),
+          uuid: `uuid-task-notification-${taskId}`,
+          session_id: 'sess-mgr',
+        } as unknown as SDKMessage);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      },
       async say(text, sayOptions = {}) {
         push({
           type: 'assistant',
@@ -106,7 +128,11 @@ function fakeSdk(): { fn: typeof sdkQuery; sessions: FakeSession[] } {
       } as unknown as SDKMessage;
 
       void (async () => {
-        for await (const message of params.prompt as AsyncIterable<unknown>) void message;
+        for await (const message of params.prompt as AsyncIterable<{
+          message?: { content?: unknown };
+        }>) {
+          inputs.push(String(message.message?.content));
+        }
       })();
 
       for (;;) {
@@ -304,6 +330,149 @@ describe('report イベントの awaitingBackground（3条件すべてを満た�
 
     const [report] = await reportEvents(s.events, 1);
     expect(report?.awaitingBackground).toEqual({ count: 1, breakdown: 'local_bash×1' });
+  });
+});
+
+// 作業者が残した背景処理は担当の待ちから外れる（上の describe）ので、その完了は alteroid が担当を起こさない限り誰も起こさない。
+// 外した分だけを起こす対応は `awaitedBackgroundTasks` と `RunnerSession#onTaskNotification` の両側から指している。
+describe('終わった作業者が残した背景処理の完了で、止まっている担当を起こす', () => {
+  const OUT = '/tmp/out-bash-1.txt';
+
+  // 「push しない」を測る前に、偽の SDK と runner の非同期の連鎖を流し切る。実時間で待たない（待ちは 0 ms の tick だけ。#2146）:
+  // 偽の時計にしない: 偽の SDK 自身が `setTimeout(0)` で進むので、時計を止めると詰まるため。
+  async function settle(): Promise<void> {
+    for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  /** 担当が背景の作業者を待って閉じ → 作業者が bash-1 を残して消える → 担当が「試験を流している」と報告して done。 */
+  async function workerLeavesBash(s: ReturnType<typeof setup>): Promise<FakeSession> {
+    await s.host.start({ managerId: 'mgr-1', request: '調べて', cwd: '/work/project' });
+    const session = await firstSession(s.sessions);
+    await session.backgroundTasksChanged([{ id: 'agent-1', taskType: 'local_agent' }]);
+    await session.say('作業者を待つ');
+    await session.finish('作業者を待つ');
+    await reportEvents(s.events, 1);
+    await session.backgroundTasksChanged([
+      { id: 'agent-1', taskType: 'local_agent' },
+      { id: 'bash-1', taskType: 'local_bash', parentTaskId: 'agent-1' },
+    ]);
+    await session.backgroundTasksChanged([
+      { id: 'bash-1', taskType: 'local_bash', parentTaskId: 'agent-1' },
+    ]);
+    return session;
+  }
+
+  async function managerReportsDone(session: FakeSession, s: ReturnType<typeof setup>) {
+    await session.restart('sess-mgr');
+    await session.say('作業者が試験を流している');
+    await session.finish('作業者が試験を流している');
+    const [, second] = await reportEvents(s.events, 2);
+    expect(second?.status).toBe('done');
+  }
+
+  it('(a) 担当が done になった後に子の完了が届くと、出力のパスと id を載せて担当へ push する', async () => {
+    const s = setup();
+    const session = await workerLeavesBash(s);
+    await managerReportsDone(session, s);
+    expect(session.inputs).toHaveLength(1);
+
+    await session.notify('bash-1', { outputFile: OUT });
+
+    await vi.waitFor(() => expect(session.inputs).toHaveLength(2));
+    const pushed = session.inputs[1] ?? '';
+    expect(pushed).toContain(OUT);
+    expect(pushed).toContain('id=bash-1');
+    expect(pushed).toContain('agentId=agent-1');
+    expect(pushed).toContain('既に終わっていて');
+    expect(pushed).toContain('待たずに出力を読み');
+    expect(pushed).not.toContain('#1554');
+  });
+
+  it('(b) 親の作業者がまだ一覧に居る間に子の完了が届いても、担当へ push しない', async () => {
+    const s = setup();
+    await s.host.start({ managerId: 'mgr-1', request: '調べて', cwd: '/work/project' });
+    const session = await firstSession(s.sessions);
+    await session.backgroundTasksChanged([
+      { id: 'agent-1', taskType: 'local_agent' },
+      { id: 'bash-1', taskType: 'local_bash', parentTaskId: 'agent-1' },
+    ]);
+    await session.say('作業者を待つ');
+    await session.finish('作業者を待つ');
+    await reportEvents(s.events, 1);
+
+    await session.notify('bash-1', { outputFile: OUT });
+    await settle();
+
+    expect(session.inputs).toHaveLength(1);
+  });
+
+  // 前景の（同期の）作業者は一覧に載らない。その子の Bash にも parent_task_id は付きうるが、作業者は生きているので「終わった」とは言えない
+  // （同期の作業者の残りは SubagentStop と #1554 が面倒を見る）
+  it('(e) 親が一度も一覧に載らなかった（前景の作業者の）子の完了では、ターン中でも done の後でも push しない', async () => {
+    const s = setup();
+    await s.host.start({ managerId: 'mgr-1', request: '調べて', cwd: '/work/project' });
+    const session = await firstSession(s.sessions);
+
+    // ターン中に子が載って消え、完了が届く（担当は running）。報告の区切りで配られてはならない
+    await session.backgroundTasksChanged([
+      { id: 'bash-fg', taskType: 'local_bash', parentTaskId: 'agent-fg' },
+    ]);
+    await session.backgroundTasksChanged([]);
+    await session.notify('bash-fg', { outputFile: OUT });
+    await session.say('作業者の結果を確かめた');
+    await session.finish('作業者の結果を確かめた');
+    await reportEvents(s.events, 1);
+    await settle();
+    expect(session.inputs).toHaveLength(1);
+
+    // done になった後に別の子の完了が届く
+    await session.backgroundTasksChanged([
+      { id: 'bash-fg2', taskType: 'local_bash', parentTaskId: 'agent-fg' },
+    ]);
+    await session.backgroundTasksChanged([]);
+    await session.notify('bash-fg2', { outputFile: OUT });
+    await settle();
+    expect(session.inputs).toHaveLength(1);
+  });
+
+  it('(c) parent_task_id の無い背景処理（担当自身の Bash）の完了では、この経路で push しない', async () => {
+    const s = setup();
+    await s.host.start({ managerId: 'mgr-1', request: '調べて', cwd: '/work/project' });
+    const session = await firstSession(s.sessions);
+    await session.backgroundTasksChanged([{ id: 'bash-own', taskType: 'local_bash' }]);
+    await session.say('完了を待つ');
+    await session.finish('完了を待つ');
+    await reportEvents(s.events, 1);
+    await session.backgroundTasksChanged([]);
+
+    await session.notify('bash-own', { outputFile: OUT });
+    await settle();
+
+    expect(session.inputs).toHaveLength(1);
+  });
+
+  it('(d) 担当が waiting_human の間に届いたら積んでおき、報告の区切りで配る', async () => {
+    const s = setup();
+    const session = await workerLeavesBash(s);
+    await session.restart('sess-mgr');
+    session.ask('Bash', { command: 'echo hi' });
+    await session.finish('確認をお願いします');
+    const [, waiting] = await reportEvents(s.events, 2);
+    expect(waiting?.status).toBe('waiting_human');
+
+    await session.notify('bash-1', { outputFile: OUT });
+    await settle();
+    expect(session.inputs).toHaveLength(1);
+
+    const requestId = s.host.list()[0]?.waiting[0]?.requestId;
+    if (requestId === undefined) throw new Error('waiting が見つからない');
+    await s.host.answer('mgr-1', { requestId, decision: 'allow', message: 'どうぞ' });
+    await session.say('実行した');
+    await session.finish('実行した');
+
+    await vi.waitFor(() => expect(session.inputs).toHaveLength(2));
+    expect(session.inputs[1]).toContain(OUT);
+    expect(session.inputs[1]).toContain('id=bash-1');
   });
 });
 

@@ -169,6 +169,8 @@ describe('countManagerSituation', () => {
       usageStoppedIdle: 0,
       runnerVanished: 0,
       silentTurn: 0,
+      detachedProcesses: 0,
+      backgroundWhileDone: 0,
     });
   });
 

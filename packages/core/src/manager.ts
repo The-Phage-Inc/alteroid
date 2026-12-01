@@ -545,6 +545,12 @@ export interface ManagerSummary {
    */
   liveBackgroundTasks?: number;
   /**
+   * 委譲の CLI の木の外へ切り離された生きたプロセスの本数（#6886）。`&`・`nohup`・`setsid` で切り離した試験やビルドで、
+   * `liveBackgroundTasks` には数えられず、終わっても担当は起こされない。`undefined` は「0 本」ではなく「分からない」
+   * （未聴取・古い runner・走査しない構成）。名簿の観測を読むだけなので少し古いことがある。
+   */
+  detachedProcesses?: number;
+  /**
    * 分類器（auto mode）の拒否が上限を越えている相手（担当本人・作業者）。名簿の観測を読むだけなので少し古いことがある。
    * `undefined` は「分からない」（未聴取・古い runner）。空配列は「越えている相手は居ない」。
    */
@@ -3185,6 +3191,7 @@ class Pool implements ManagerPool {
   #observedSessionField<
     K extends
       | 'sessionBackgroundTasks'
+      | 'sessionDetachedProcesses'
       | 'sessionClassifierDenials'
       | 'sessionPeerApprovals'
       | 'sessionTokenFingerprints',
@@ -3271,6 +3278,11 @@ class Pool implements ManagerPool {
     },
   ): ManagerSummary {
     const job = record.job;
+    // 本数が分からない（`undefined`）は走りかけ無しと読む: 取れない軸に印を作らないため
+    const liveWorkOf = (field: 'sessionBackgroundTasks' | 'sessionDetachedProcesses') =>
+      (this.#observedSessionField(field, job.runnerId, job.id) ?? 0) >= 1;
+    const doneWithLiveWork =
+      liveWorkOf('sessionBackgroundTasks') || liveWorkOf('sessionDetachedProcesses');
     return summaryOf(record, {
       live: isLive(record, view.silent),
       runnerLostSince: lostSinceOf(record, view.silent),
@@ -3289,7 +3301,7 @@ class Pool implements ManagerPool {
       silentTurn:
         view.silentTurnNowMs === undefined || this.#observingSinceMs === undefined
           ? undefined
-          : silentTurnOf(record, view.silentTurnNowMs, this.#observingSinceMs),
+          : silentTurnOf(record, view.silentTurnNowMs, this.#observingSinceMs, doneWithLiveWork),
     });
   }
 
@@ -3302,6 +3314,12 @@ class Pool implements ManagerPool {
       record.job.id,
     );
     if (tasks !== undefined) result = { ...result, liveBackgroundTasks: tasks };
+    const detached = this.#observedSessionField(
+      'sessionDetachedProcesses',
+      record.job.runnerId,
+      record.job.id,
+    );
+    if (detached !== undefined) result = { ...result, detachedProcesses: detached };
     const denials = this.#observedSessionField(
       'sessionClassifierDenials',
       record.job.runnerId,

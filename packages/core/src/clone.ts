@@ -118,7 +118,6 @@ import {
   EXCHANGE_KIND_REPLY_PREFIX,
   EXCHANGE_KIND_THINNING_PREFIX,
 } from './exchange-kind.js';
-import { decideInitiativeTick, type InitiativeGateDecision } from './initiative-gate.js';
 import {
   DAEMON_ATTACHMENT_USAGE_SOURCE,
   DAEMON_RUNNER_REGISTRY_SOURCE,
@@ -170,6 +169,7 @@ import {
   type WorkerToolEvent,
 } from './manager.js';
 import {
+  describeMemoryDuplicateHeadings,
   describeMemoryTidyTargets,
   renderMemoryDocuments,
   renderMemoryDocumentsWithBake,
@@ -2367,19 +2367,6 @@ class Clone implements CloneHost {
     );
   }
 
-  // 回さなかった回の跡: 書かないと「tick が来なかった」と「門が畳んだ」が日誌から区別できず、門の判定が間違っていても永久に見えないため
-  async #noteSkippedInitiativeTick(
-    gate: Extract<InitiativeGateDecision, { run: false }>,
-  ): Promise<void> {
-    await this.#journalSelf(
-      'outbound',
-      `${EXCHANGE_KIND_THINNING_PREFIX}動ける仕事が無い発意 tick なので、ターンを起こさずに畳んだ（モデルへは1文字も渡していない）。` +
-        `待ち行列: queued=${gate.queued} needs_decision=${gate.needsDecision} waiting=${gate.waiting}` +
-        `（queued のうち起点の会話が無い自分のメモ（門を開けない）: ${gate.unanchoredSelfMemos}件）、` +
-        `直近に発意 tick のターンを回した時刻: ${gate.lastTickAt ?? 'なし'}`,
-    );
-  }
-
   async #noteRedeliveryPredicateHitB(managerId: string): Promise<void> {
     await this.#journalSelf(
       'outbound',
@@ -3550,16 +3537,23 @@ class Clone implements CloneHost {
       return;
     }
     // 的の一覧は定期の棚卸しの刻みにだけ添える: 会話終了・shutdown の蒸留は会話を記憶へ移すのが本題のため。測れなかったら添えてもターンは止めない: 記憶が読めない回に棚卸しを落とすと、いちばん畳みたい状態で仕事が消えるため
-    let tidyTargets: string | undefined;
+    // 食い違い・重複の候補も同じ刻みにだけ添える: 撤回・訂正を消すのは記憶全体を見渡す棚卸しの仕事で、会話終了の蒸留はその会話で直された分を直すのが本題のため
+    let tidyOption: { tidyTargets?: string; duplicateHeadings?: string } = {};
     if (event.reason === 'scheduled') {
       try {
-        tidyTargets = describeMemoryTidyTargets(await this.#stores.persona.documents());
+        const documents = await this.#stores.persona.documents();
+        tidyOption = {
+          tidyTargets: describeMemoryTidyTargets(documents),
+          duplicateHeadings: describeMemoryDuplicateHeadings(documents),
+        };
       } catch (error) {
-        tidyTargets = `棚卸しの的: 測れなかった（理由: ${reasonOf(error)}）。memory_list から自分で探すこと。`;
+        tidyOption = {
+          tidyTargets: `棚卸しの的: 測れなかった（理由: ${reasonOf(error)}）。memory_list から自分で探すこと。`,
+          duplicateHeadings: `食い違い・重複の候補: 測れなかった（理由: ${reasonOf(error)}）。memory_outline で自分で探すこと。`,
+        };
       }
     }
     const distillReason = event.reason === 'shutdown' ? 'conversation_end' : event.reason;
-    const tidyOption = tidyTargets === undefined ? {} : { tidyTargets };
     const distillPrompt = buildDistillPrompt(distillReason, tidyOption);
     await this.#journal(
       turnInputEntry({
@@ -3808,15 +3802,7 @@ class Clone implements CloneHost {
   async #handleSelfInitiative(
     event: Extract<InboxEvent, { type: 'self_initiative' }>,
   ): Promise<void> {
-    // 動ける仕事が無い回は、モデルへ1文字も渡さず畳む（#5469 P6a）。ここで return しても合図は呼び出し元が処理済みにする（配り直されない）
-    const gate = await decideInitiativeTick(this.#stores, {
-      cause: event.cause ?? 'schedule',
-      now: new Date(),
-    });
-    if (!gate.run) {
-      await this.#noteSkippedInitiativeTick(gate);
-      return;
-    }
+    // 待ち行列の状態で間引かない: 動ける仕事が無い（waiting ばかりの）ときこそ、次の打ち手を考える機会であるため（オーナーの依頼 2026-12-01。#5469 P6a の門を外した）
     const digest = await this.#digest.recent();
     await this.#journal(
       turnInputEntry({
