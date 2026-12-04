@@ -120,6 +120,7 @@ import {
 } from './exchange-kind.js';
 import {
   DAEMON_ATTACHMENT_USAGE_SOURCE,
+  DAEMON_CLONE_SESSION_SOURCE,
   DAEMON_RUNNER_REGISTRY_SOURCE,
   DAEMON_TOKEN_POOL_REOPENED_SOURCE,
   isDaemonSelfNotice,
@@ -159,6 +160,8 @@ import type {
   ReopenSessionResult,
   SessionRefusalWindow,
 } from './host.js';
+import { HELD_FORCE_FOLD_AFTER_MS } from './held-messages.js';
+import { cloneSessionReopenedNudge, type NudgeTask, RunnerOwedWake } from './runner-owed-wake.js';
 import { createRunnerRegistry, type RunnerClient } from './runner-protocol.js';
 import {
   createManagerPool,
@@ -511,6 +514,15 @@ function usageBlockAlwaysRearms(event: InboxEvent): boolean {
   );
 }
 
+/**
+ * 背景処理が終わってから CLI が完了の知らせでターンを起こすまでを待つ長さ（`RunnerOwedWake#blocksInputClose`。#6917）。
+ * runner の `INPUT_CLOSE_OWED_WAKE_GRACE_MS` と同じ1分: 起こすのは本体の中ですぐ（秒の単位）で、長くしても閉じるのが遅れるだけで知らせは失わない。
+ */
+const CLONE_INPUT_CLOSE_OWED_WAKE_GRACE_MS = 60_000;
+
+/** 作業者（サブエージェント）の背景処理の種類。runner の `BACKGROUND_AGENT_TASK_TYPE` と同じ値。 */
+const CLONE_BACKGROUND_AGENT_TASK_TYPE = 'local_agent';
+
 export interface CloneOptions {
   stores: Stores;
   provider?: Pick<AgentProvider, 'id' | 'capabilities'>;
@@ -565,6 +577,16 @@ export interface CloneOptions {
   onFirstTurnToolSearch?: (line: string) => Promise<void>;
   /** 人間の「止める」操作が `interrupt` の答えを待つ期限（既定 {@link CLONE_INTERRUPT_TIMEOUT_MS}。#4664）。試験が短くするための口。 */
   interruptTimeoutMs?: number;
+  /**
+   * 背景処理の完了で CLI が起こすはずのターンを待って、入力を閉じる（鍵の付け替え・文脈窓の詰め直し・開き直し）のを控える長さ
+   * （既定 {@link CLONE_INPUT_CLOSE_OWED_WAKE_GRACE_MS}。#6917）。試験が短くするための口。
+   */
+  inputCloseOwedWakeGraceMs?: number;
+  /**
+   * 鍵の付け替えを、生きている背景処理のために控える上限（既定 {@link HELD_FORCE_FOLD_AFTER_MS}＝15 分。担当の鍵の回転の待ちと同じ。#6929）。
+   * 過ぎたら背景処理を打ち切って閉じる。試験が短くするための口。人間の開き直しと文脈窓の詰め直しには掛けない。
+   */
+  tokenRecycleBackgroundWaitMs?: number;
   profile?: ProfileApplier;
   // デーモンが作った同じインスタンスを渡す: 別のインスタンスを持つと直列化の意味が消え、層ごとに違う本文が残るため
   profileService?: ProfileService;
@@ -749,6 +771,23 @@ class Clone implements CloneHost {
   readonly #restoreUnreadRetryDelays: readonly number[];
   readonly #contextUsageTimeoutMs: number;
   readonly #interruptTimeoutMs: number;
+  /**
+   * CLI のターンの開きと、背景処理の完了で CLI が起こすはずのターン（借り）。入力を閉じる時機（`#inputStream`）だけが読む（#6917）。
+   * 報告・会話・受信箱の流れはこれを読まない。
+   */
+  readonly #owedWake = new RunnerOwedWake();
+  /** 入力を閉じるのを、借りのために控える長さ（`CloneOptions#inputCloseOwedWakeGraceMs`）。 */
+  readonly #inputCloseOwedWakeGraceMs: number;
+  /** 借りの猶予が過ぎたら入力の読み手を起こし直すタイマー（`#wakeAfterOwedGrace`）。重ねて張らない。 */
+  #owedGraceWakeTimer: ReturnType<typeof setTimeout> | undefined;
+  /** 鍵の付け替えを背景処理のために控える上限（`CloneOptions#tokenRecycleBackgroundWaitMs`）。 */
+  readonly #tokenRecycleBackgroundWaitMs: number;
+  /** 上限に届いたら入力の読み手を起こし直すタイマー（`#wakeAtTokenRecycleBackgroundDeadline`）。重ねて張らない。 */
+  #tokenRecycleBackgroundWaitTimer: ReturnType<typeof setTimeout> | undefined;
+  /** 「背景処理のために鍵の付け替えを控えている」を日誌へ書いた依頼（最初に頼まれた時刻）。同じ依頼で二度書かない。 */
+  #tokenRecycleHoldNotedFor: number | undefined;
+  /** 完了の知らせが運んだ出力の置き場所（task id → output_file）。畳んだ先への一言に載せる。セッションを閉じたら捨てる。 */
+  readonly #taskOutputFiles = new Map<string, string>();
   /**
    * 日報（`clone-daily-report.ts`）。作り直しの間隔が constructor のオプションで決まるので、constructor の中で作る。
    * 口は呼ばれるまで読まない関数で組む。口は Promise を直に返す（`async` で包まない）: `await` の段を増やさないため。
@@ -1091,6 +1130,8 @@ class Clone implements CloneHost {
       contextUsageTimeoutMs,
       onFirstTurnToolSearch,
       interruptTimeoutMs,
+      inputCloseOwedWakeGraceMs,
+      tokenRecycleBackgroundWaitMs,
       profile,
       profileService,
       credentialService,
@@ -1150,6 +1191,9 @@ class Clone implements CloneHost {
     this.#contextUsageTimeoutMs = contextUsageTimeoutMs ?? CONTEXT_USAGE_READ_TIMEOUT_MS;
     this.#onFirstTurnToolSearch = onFirstTurnToolSearch;
     this.#interruptTimeoutMs = interruptTimeoutMs ?? CLONE_INTERRUPT_TIMEOUT_MS;
+    this.#inputCloseOwedWakeGraceMs =
+      inputCloseOwedWakeGraceMs ?? CLONE_INPUT_CLOSE_OWED_WAKE_GRACE_MS;
+    this.#tokenRecycleBackgroundWaitMs = tokenRecycleBackgroundWaitMs ?? HELD_FORCE_FOLD_AFTER_MS;
     this.#env = envSource;
     this.#childEnvBase = childEnvBase ?? envSource;
     this.#credentials = credentials;
@@ -3834,6 +3878,8 @@ class Clone implements CloneHost {
     readSignalIds: readonly string[] = [],
     /** 回答のターンが答えた承認の `taskIds`（自動 done が、回答の返答で閉じる task を絞るため）。 */
     answeredTaskIds: readonly string[] = [],
+    /** 真なら入力を `synthetic` で積む（{@link AgentUserInput.synthetic}）。人間の発言・承認への人間の回答のターンだけが偽。 */
+    synthetic = false,
   ): Promise<TurnOutcome> {
     if (kind !== 'distill') this.#distillMemory.markActivity();
 
@@ -3905,7 +3951,7 @@ class Clone implements CloneHost {
       const input = await this.#turnInput.withFreshMemory(withHumanActions);
       timer?.add('composeInput', Date.now() - composeStartedAt);
       timer?.modelStarted();
-      this.#pushInput(input, images);
+      this.#pushInput(input, images, synthetic);
       // `#ensureQuery` より後で送る: セッションの起動そのものはまだ考え始めておらず、先に送ると手が動いていないのに考えていると言うことになるため
       this.#emit(conversationId, { type: 'thinking' });
       // 送った後に書く: 入力を投げるまでの時間と順序を観測で動かさないため。書けなくてもターンは止めない
@@ -3951,7 +3997,8 @@ class Clone implements CloneHost {
     /** 仕事が属する会話（{@link Turn.originConversationId}）。マネージャーからの一件のターンだけが渡す。 */
     originConversationId: string | null = null,
   ): Promise<TurnOutcome> {
-    return this.#runTurn(null, text, kind, null, images, originConversationId);
+    // 合図は alteroid が組んだものなので synthetic。人間の言葉を運ぶ `#runHumanTurn` と `human_answer` は `#runTurn` を直接呼んで偽のままにする
+    return this.#runTurn(null, text, kind, null, images, originConversationId, [], [], true);
   }
 
   // 「消された」と「読めなかった」を区別する: 前者は本文なしのターンが正しく、後者は器の瞬断で本文なしで動かす理由にならないため
@@ -4104,10 +4151,14 @@ class Clone implements CloneHost {
     };
   }
 
-  #pushInput(text: string, images: readonly AgentInputImage[] = []): void {
+  #pushInput(text: string, images: readonly AgentInputImage[] = [], synthetic = false): void {
     // `#usageBlockedAccumulatedChars` を積む場所はここ1か所だけ: `#runTurn` 側で数え直すと、並び順（`composeTurnInputText`）が変わったときに二重管理になるため。
     this.#usageBlockedAccumulatedChars += text.length;
-    this.#sdkSession.enqueueInput(images.length === 0 ? { text } : { text, images });
+    this.#sdkSession.enqueueInput({
+      text,
+      ...(images.length === 0 ? {} : { images }),
+      ...(synthetic ? { synthetic: true } : {}),
+    });
     this.#sdkSession.wakeInput();
   }
 
@@ -4122,17 +4173,40 @@ class Clone implements CloneHost {
       // 畳むのはターンの境界（積まれた入力が無く `#turn === null`）だけにする: 途中で畳むと、`rejected` で回した課金枠で通るはずの仕事を殺し、`#read` の `finally` が未完のターンを「セッションが終了した」という失敗として依頼者へ届けるため。
       // `#stopped` に相乗りしない: クローン全体の停止と混ぜると「トークンを回したらクローンが止まる」になるため。
       // 文脈窓で畳む印も同じ境界で見るが、作り直すとき resume しない（`#recycleForContextWindow` の doc）。印を2つに分けているのは、トークンを回すだけで会話が切れないようにするためである。
+      // `turn === null` だけで判じない（#6917）: 背景処理がクローンのターンの外で終わると、CLI は完了の知らせで自分からターンを起こし、
+      // そのターンには `turn` が無い。途中で閉じると、以後の道具の呼び出しは PreToolUse のフックを問い合わせられず、ターンを止めないまま
+      // 1件ずつ "The user doesn't want to take this action right now…" で取り消される。起こす直前に閉じると知らせが失われる。
+      // だから CLI のターンの開きと借りの猶予を `RunnerOwedWake#blocksInputClose` から読む（runner の `#atInputCloseBoundary` と同じ判定）。
+      // 背景処理が生きている間も閉じない（#6924。runner の `liveBackgroundTasks.length === 0` と同じ）: 閉じるとその完了の知らせは
+      // 閉じたプロセスに残ったまま、開き直したセッションへは届かない（借りもまだ生じていないので一言も入らない）。
+      // ただし鍵の付け替えは背景処理を上限なしには待たない（#6929。担当の `StaleTokenFold` の鍵の回転と同じ形）: 鍵が枠に当たった回は、
+      // 閉じるまで新しい鍵での起こし（`onTokenSessionRecycled`）が届かず、クローンは枠で止まったまま何も書けないため。
+      // `#tokenRecycleBackgroundWaitOver` が真なら、生きている背景処理を打ち切って閉じ、開き直した先へ名指す（`#postReopenedNudge`）。
+      const wantsClose =
+        this.#sdkSession.wantsTokenRecycle ||
+        this.#sdkSession.wantsContextWindowRecycle ||
+        this.#sdkSession.wantsReopen;
+      const heldByBackground =
+        this.#owedWake.liveCount > 0 && !this.#tokenRecycleBackgroundWaitOver();
       if (
-        (this.#sdkSession.wantsTokenRecycle ||
-          this.#sdkSession.wantsContextWindowRecycle ||
-          this.#sdkSession.wantsReopen) &&
-        this.#sdkSession.turn === null
+        wantsClose &&
+        this.#sdkSession.turn === null &&
+        !this.#owedWake.blocksInputClose(this.#inputCloseOwedWakeGraceMs) &&
+        !heldByBackground
       ) {
         // 入力を閉じる（SDK のプロセスが終わる）前に、走っている文脈占有の観測の完了を待つ（取り消さない）。待つ間に状態が変わりうるので、待ったら境界の判定からやり直す
         if (this.#contextUsagePending > 0) {
           await this.#whenContextUsageIdle();
           continue;
         }
+        // 一言の材料は閉じる前に読む: 閉じた後は次のセッションの出来事が借りの帳面と一覧を動かすため（runner の `#reopenForTokenRotation` と同じ順）
+        const why = this.#sdkSession.wantsTokenRecycle
+          ? '鍵の付け替えのため'
+          : this.#sdkSession.wantsReopen
+            ? '開き直しの依頼のため'
+            : '文脈窓を詰め直すため';
+        const cut = this.#owedWake.liveTasks();
+        const owed = this.#owedWake.takeOwed();
         // 文脈窓のほう（`#recycleForContextWindow`）では知らせない: 鍵と無関係で、鳴らすと「トークンが戻った」という嘘の合図が入るため。知らせの失敗は握る: セッションの作り直しを巻き添えにしないため。
         const recycledForToken = this.#sdkSession.takeTokenRecycle();
         // 閉じたことを残す: 鍵の印はここで下ろすので、残さないと古いセッションが終わりきるまでの間、次のターンが閉じたセッションへ積まれる
@@ -4144,10 +4218,135 @@ class Clone implements CloneHost {
             noteDroppedRecord('認証トークンのセッション作り直しの知らせ', 'clone', error);
           }
         }
+        this.#postReopenedNudge(why, owed, cut);
+        this.#taskOutputFiles.clear();
         return;
+      }
+      // 閉じるのを借りの猶予だけが止めているなら、猶予が過ぎた所で判定し直す: 過ぎたこと自体は出来事にならず、誰も起こさないため
+      if (wantsClose) this.#wakeAfterOwedGrace();
+      // 鍵の付け替えを背景処理が止めているなら、待ちの上限で判定し直し、控えていることを日誌へ1行残す（#6929）
+      if (heldByBackground && this.#sdkSession.wantsTokenRecycle) {
+        this.#wakeAtTokenRecycleBackgroundDeadline();
+        this.#noteTokenRecycleHeldByBackground();
       }
       await this.#sdkSession.waitForInput();
     }
+  }
+
+  /**
+   * 鍵の付け替えで、生きている背景処理をもう待たないか（#6929）。担当の側（`StaleTokenFold` の鍵の回転。#5044・#5109）と同じ2つ:
+   * - 最初に頼まれてから待ちの上限（`HELD_FORCE_FOLD_AFTER_MS`）を過ぎた。終わらない背景処理（見張り・長い Bash）とみなす。
+   * - クローンが枠で止まっていて、生きている背景処理が全部作業者（`local_agent`）。作業者は同じ使えない鍵で走るので、待っても進まない。
+   *   鍵を使わない子プロセス（テスト・ビルド）が混ざっていれば待つ。セッションの鍵と枠に当たった鍵が両方分かって食い違うなら待つ。
+   * 人間の開き直しと文脈窓の詰め直しには掛けない（偽）: 急がないので、背景処理を失わない側に倒す。
+   */
+  #tokenRecycleBackgroundWaitOver(): boolean {
+    const requestedAt = this.#sdkSession.tokenRecycleRequestedAt;
+    if (!this.#sdkSession.wantsTokenRecycle || requestedAt === undefined) return false;
+    if (Date.now() - requestedAt >= this.#tokenRecycleBackgroundWaitMs) return true;
+    if (this.#usageBlocked === null) return false;
+    const sessionTokenId = this.#sdkSession.sessionTokenIdentity?.tokenId;
+    if (
+      sessionTokenId !== undefined &&
+      this.#usageBlockedAtTokenId !== undefined &&
+      sessionTokenId !== this.#usageBlockedAtTokenId
+    ) {
+      return false;
+    }
+    const live = this.#owedWake.liveTasks();
+    return (
+      live.length > 0 && live.every((task) => task.taskType === CLONE_BACKGROUND_AGENT_TASK_TYPE)
+    );
+  }
+
+  #wakeAtTokenRecycleBackgroundDeadline(): void {
+    if (this.#tokenRecycleBackgroundWaitTimer !== undefined) return;
+    const requestedAt = this.#sdkSession.tokenRecycleRequestedAt;
+    if (requestedAt === undefined) return;
+    const left = requestedAt + this.#tokenRecycleBackgroundWaitMs - Date.now();
+    const timer = setTimeout(
+      () => {
+        this.#tokenRecycleBackgroundWaitTimer = undefined;
+        this.#sdkSession.wakeInput();
+      },
+      Math.max(0, left),
+    );
+    timer.unref?.();
+    this.#tokenRecycleBackgroundWaitTimer = timer;
+  }
+
+  // 依頼ごとに1行だけ: 読み手は一覧が変わるたびに起きるので、起きるたびに書くと同じ行が積まれるため
+  #noteTokenRecycleHeldByBackground(): void {
+    const requestedAt = this.#sdkSession.tokenRecycleRequestedAt;
+    if (requestedAt === undefined || this.#tokenRecycleHoldNotedFor === requestedAt) return;
+    this.#tokenRecycleHoldNotedFor = requestedAt;
+    const live = this.#owedWake
+      .liveTasks()
+      .map((task) => `${task.id}（${task.taskType}）`)
+      .join('、');
+    const dueAt = new Date(requestedAt + this.#tokenRecycleBackgroundWaitMs).toISOString();
+    void this.#journalSelf(
+      'outbound',
+      `${EXCHANGE_KIND_DECISION_PREFIX}鍵の付け替えのセッションの畳み直しを、生きている背景処理（${live}）が終わるまで控える。` +
+        `待ちの上限（${String(Math.round(this.#tokenRecycleBackgroundWaitMs / 60_000))} 分、${dueAt}）を過ぎたら打ち切って畳む（#6929）。` +
+        '控えている間、新しい鍵での起こしは届かない。',
+    ).catch((error: unknown) => {
+      noteDroppedRecord('鍵の付け替えを控えた日誌', 'clone', error);
+    });
+  }
+
+  /**
+   * 畳んで開き直した先の最初のターンへ一言入れる（#6928・#6929）。借り（猶予の間に CLI が起こさなかった完了）と、打ち切った背景処理を名指す。
+   * 受信箱へ合図として積む: クローンの開き直しは次の入力まで遅れるので、入力に積むだけでは誰もターンを起こさないため。
+   * 枠で止まっている間は合図ごと保持され、新しい鍵での起こしと一緒に配られる。
+   */
+  #postReopenedNudge(
+    why: string,
+    owed: readonly { id: string; taskType: string }[],
+    cut: readonly { id: string; taskType: string }[],
+  ): void {
+    if (owed.length === 0 && cut.length === 0) return;
+    const withOutput = (task: { id: string; taskType: string }): NudgeTask => ({
+      ...task,
+      outputFile: this.#taskOutputFiles.get(task.id) ?? null,
+    });
+    const text = cloneSessionReopenedNudge({
+      why,
+      owed: owed.map(withOutput),
+      cut: cut.map(withOutput),
+    });
+    if (cut.length > 0) {
+      void this.#journalSelf(
+        'outbound',
+        `${EXCHANGE_KIND_DECISION_PREFIX}${why}、生きていた背景処理を打ち切ってセッションを畳んだ（` +
+          `${cut.map((task) => `${task.id}（${task.taskType}）`).join('、')}。#6929）。開き直した先へ名指す。`,
+      ).catch((error: unknown) => {
+        noteDroppedRecord('背景処理を打ち切った日誌', 'clone', error);
+      });
+    }
+    try {
+      this.post({
+        type: 'external',
+        id: randomUUID(),
+        at: new Date().toISOString(),
+        source: DAEMON_CLONE_SESSION_SOURCE,
+        payload: { text },
+      });
+    } catch (error) {
+      noteDroppedRecord('畳み直しの後の一言', 'clone', error);
+    }
+  }
+
+  #wakeAfterOwedGrace(): void {
+    if (this.#owedGraceWakeTimer !== undefined) return;
+    const left = this.#owedWake.owedGraceLeftMs(this.#inputCloseOwedWakeGraceMs);
+    if (left <= 0) return;
+    const timer = setTimeout(() => {
+      this.#owedGraceWakeTimer = undefined;
+      this.#sdkSession.wakeInput();
+    }, left);
+    timer.unref?.();
+    this.#owedGraceWakeTimer = timer;
   }
 
   // -------------------------------------------------------------------------
@@ -4221,6 +4420,8 @@ class Clone implements CloneHost {
     this.#usageBlockedAccumulatedChars = 0;
     // 前のセッションで観測した値を持ち越さない: init が届く前の `self_status` が古いモデル id や effort を「いまの値」として返すため
     this.#forgetObservedFacts();
+    // 背景処理の一覧は新しいプロセスで空から数え直す（`SDKBackgroundTasksChangedMessage` の doc）。借りは消さない（runner の `#applySessionStarted` と同じ）
+    this.#owedWake.resetLiveSet();
 
     const q = this.#driver.open(await this.#buildSessionSpec(resume));
     this.#sdkSession.open(q, this.#read(q));
@@ -5113,6 +5314,8 @@ class Clone implements CloneHost {
         });
       }
     } finally {
+      // CLI のプロセスが終わった: そのターンも終わっている（#6919 の案A。runner の `#read` と同じ判定）。`clearQuery` より前に外す: 次のプロセスはその後にしか開かないため
+      this.#owedWake.noteProcessEnded();
       if (!this.#sdkSession.stopped) {
         // 作り直しのために入力を閉じたセッションなら、立っているターンは次のセッションを待っている次のターンなので、失敗にも解決にもしない（`#ensureQuery` が `clearQuery()` を待っている）
         const endedForRecycle = this.#sdkSession.inputEndedForRecycle;
@@ -5224,6 +5427,10 @@ class Clone implements CloneHost {
         return;
       }
 
+      // 照合の鍵（`AgentUserInput.id`）を付けるのは runner の担当だけで、クローンは入力に id を付けない
+      case 'input_taken':
+        return;
+
       case 'compaction': {
         return this.#applyCompaction(event);
       }
@@ -5236,16 +5443,29 @@ class Clone implements CloneHost {
         return this.#applyTurnEnded(event);
       }
 
-      // 反応を足さない: 背景処理（`background_tasks`）を数えるのはマネージャー層（`runner.ts`）で、
-      // この層は見ないと決めてある。クローンのターンは人間が読む面で、報告を握り潰す判断が別に要る。
-      // 例外は `delegation_notified` の失敗通知だけ: 作業者が上限で落ちた事実だけを覚え、次の道具の結果へ添える（#4911）。
+      // 報告・会話への反応を足さない: 背景処理（`background_tasks`）で報告を出す・握り潰す・起こすのはマネージャー層（`runner.ts`）で、
+      // この層ではしないと決めてある。クローンのターンは人間が読む面で、報告を握り潰す判断が別に要る。
+      // 例外は2つ: `delegation_notified` の失敗通知で作業者が上限で落ちた事実を覚え、次の道具の結果へ添える（#4911）。
+      // そして入力を閉じる時機（`#inputStream`）のために、背景処理の完了で CLI が起こすはずのターンを数える（`#owedWake`。#6917）。
       case 'delegation_notified': {
         return this.#applyDelegationNotified(event);
       }
 
       case 'delegation_started':
-      case 'background_tasks':
         return;
+
+      case 'background_tasks': {
+        this.#owedWake.noteLiveSet(event.tasks);
+        // 閉じるのを背景処理が止めているなら、一覧が変わった所で読み手に判定し直させる: 一覧の変化は入力を伴わず、誰も起こさないため（#6924）
+        if (
+          this.#sdkSession.wantsTokenRecycle ||
+          this.#sdkSession.wantsContextWindowRecycle ||
+          this.#sdkSession.wantsReopen
+        ) {
+          this.#sdkSession.wakeInput();
+        }
+        return;
+      }
 
       // 既定で無視へ倒さない: provider が名乗り始めた事実が黙って網の外へ出る。枝が増えたらここが型で落ちる。
       default: {
@@ -5292,6 +5512,10 @@ class Clone implements CloneHost {
   async #applyDelegationNotified(
     event: Extract<AgentEvent, { type: 'delegation_notified' }>,
   ): Promise<void> {
+    if (event.taskId !== undefined) this.#owedWake.noteTaskFinished(event.taskId);
+    if (event.taskId !== undefined && event.outputFile !== undefined) {
+      this.#taskOutputFiles.set(event.taskId, event.outputFile);
+    }
     // 失敗の通知で、文言が「上限に当たった」と読めるものに限る。completed の報告の引用では立てない（#4903 と同じ）
     if (
       event.status === 'failed' &&
@@ -5312,6 +5536,7 @@ class Clone implements CloneHost {
   async #applySessionStarted(
     event: Extract<AgentEvent, { type: 'session_started' }>,
   ): Promise<void> {
+    this.#owedWake.noteTurnActivity();
     this.#sdkSession.markSawInit();
     // 投げない: 控えの失敗でセッションを殺さない。跡は残す: 諦め方が「素材が無かった」正常な経路と区別できなくなるため。
     await this.#stores.sessions.setCloneSessionId(event.sessionId).catch((error: unknown) => {
@@ -5396,6 +5621,8 @@ class Clone implements CloneHost {
   async #applyAssistantMessage(
     event: Extract<AgentEvent, { type: 'assistant_message' }>,
   ): Promise<void> {
+    // 作業者の発言では開かない: Task の中の別の層の発言で、本体のターンの頭ではないため
+    if (event.parentToolUseId === null) this.#owedWake.noteTurnActivity();
     const turn = this.#sdkSession.turn;
     const said = assistantTextOf(event.blocks);
 
@@ -5464,6 +5691,8 @@ class Clone implements CloneHost {
 
   /** SDK `turn_ended` の1件を処理する（`#apply` が振り分ける）。 */
   async #applyTurnEnded(event: Extract<AgentEvent, { type: 'turn_ended' }>): Promise<void> {
+    // 成否で絞らず、後始末（`#finishTurn` が入力の読み手を起こす）より先に閉じる: 起こされた読み手が、まだ開いているターンを見て閉じずに眠るため
+    this.#owedWake.noteTurnEnded();
     // ここでモデルの段を閉じ、後始末（finalize）を数え始める（#5086）
     const timer = this.#sdkSession.turn?.timer ?? null;
     this.#closeModelPhase(timer, event);
@@ -5831,6 +6060,20 @@ class Clone implements CloneHost {
       pendingCollapse: clone.#delivery.collapseSize,
     };
   }
+
+  /** 試験専用: 入力を閉じるのを控えているか（runner の `RunnerManagerState.cliTurnOpen` と同じ判定）。{@link cliTurnOpenForTesting} だけが呼ぶ。 */
+  static cliTurnOpen(clone: CloneHost): boolean {
+    if (!(clone instanceof Clone)) throw new Error('createClone が返した clone ではない');
+    return clone.#owedWake.blocksInputClose(clone.#inputCloseOwedWakeGraceMs);
+  }
+}
+
+/**
+ * 試験専用の観測口: クローンの CLI のターンが開いているか（借りの猶予の内を含む）を、runner の `cliTurnOpen` と同じ判定で返す（#6919）。
+ * 本番の経路は呼ばない（index.ts にも出さない）。
+ */
+export function cliTurnOpenForTesting(clone: CloneHost): boolean {
+  return Clone.cliTurnOpen(clone);
 }
 
 /** 受信箱の内側の保持分（`#unread`・`#redelivered`・`#pendingCollapse`）の件数。後始末漏れを試験で見るための形。 */

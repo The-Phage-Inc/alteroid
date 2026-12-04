@@ -78,6 +78,127 @@ describe('RunnerOwedWake: 背景処理の完了で CLI が起こすはずのタ�
   });
 });
 
+describe('RunnerOwedWake#blocksInputClose: CLI の入力を閉じる（手の空いた CLI の畳み・鍵の付け替えの畳み直し）のを控えるか', () => {
+  const GRACE = 60_000;
+
+  function clocked(): { owed: RunnerOwedWake; advance: (ms: number) => void } {
+    let now = 1_000_000;
+    return {
+      owed: new RunnerOwedWake(() => now),
+      advance: (ms) => {
+        now += ms;
+      },
+    };
+  }
+
+  it('借りもターンの開きも無ければ控えない', () => {
+    const { owed } = clocked();
+    owed.noteTurnActivity();
+    owed.noteTurnEnded();
+    expect(owed.blocksInputClose(GRACE)).toBe(false);
+  });
+
+  it('ターンが開いている間は控える（status が done のままの、CLI が自分で起こしたターンを含む）', () => {
+    const { owed, advance } = clocked();
+    owed.noteTurnActivity();
+    advance(10 * GRACE);
+    expect(owed.blocksInputClose(GRACE)).toBe(true);
+    owed.noteTurnEnded();
+    expect(owed.blocksInputClose(GRACE)).toBe(false);
+  });
+
+  it('背景処理がターンの外で終わり、CLI がまだターンを起こしていない間は控える', () => {
+    const { owed, advance } = clocked();
+    owed.noteTurnActivity();
+    owed.noteLiveSet([{ id: 'bash-1', taskType: 'local_bash' }]);
+    owed.noteTurnEnded();
+    advance(5_000);
+    owed.noteLiveSet([]);
+    advance(GRACE - 1);
+    expect(owed.blocksInputClose(GRACE)).toBe(true);
+  });
+
+  it('知らせで起きたターンが終われば、借りは返り、控えない', () => {
+    const { owed, advance } = clocked();
+    owed.noteTurnActivity();
+    owed.noteLiveSet([{ id: 'bash-1', taskType: 'local_bash' }]);
+    owed.noteTurnEnded();
+    owed.noteLiveSet([]);
+    advance(1_000);
+    owed.noteTurnActivity();
+    expect(owed.blocksInputClose(GRACE)).toBe(true);
+    owed.noteTurnEnded();
+    expect(owed.blocksInputClose(GRACE)).toBe(false);
+  });
+
+  it('借りが残っても、ターンが起きないまま猶予が過ぎたら控えない（知らせは前のターンの中で読まれている）', () => {
+    const { owed, advance } = clocked();
+    owed.noteTurnActivity();
+    owed.noteLiveSet([{ id: 'bash-1', taskType: 'local_bash' }]);
+    owed.noteTurnEnded();
+    owed.noteLiveSet([]);
+    advance(GRACE);
+    expect(owed.blocksInputClose(GRACE)).toBe(false);
+  });
+
+  it('ターンの途中で生じた借りは、そのターンの終わりから猶予を数える（長いターンの後に起こすターンを待つ）', () => {
+    const { owed, advance } = clocked();
+    owed.noteTurnActivity();
+    owed.noteLiveSet([{ id: 'bash-1', taskType: 'local_bash' }]);
+    owed.noteLiveSet([]);
+    advance(10 * GRACE);
+    owed.noteTurnEnded();
+    advance(GRACE - 1);
+    expect(owed.blocksInputClose(GRACE)).toBe(true);
+    advance(1);
+    expect(owed.blocksInputClose(GRACE)).toBe(false);
+  });
+
+  it('CLI のプロセスが終われば、turn_ended が来なくてもターンの開きは外れる。借りと猶予は残す（#6919 の案A）', () => {
+    const { owed, advance } = clocked();
+    owed.noteTurnActivity();
+    owed.noteLiveSet([{ id: 'bash-1', taskType: 'local_bash' }]);
+    owed.noteTurnEnded();
+    owed.noteLiveSet([]);
+    advance(1_000);
+    owed.noteTurnActivity();
+    owed.noteProcessEnded();
+    // 猶予の内なので、借りでまだ控える
+    expect(owed.blocksInputClose(GRACE)).toBe(true);
+    advance(GRACE);
+    // 猶予が過ぎれば控えない: 落ちたプロセスのターンの開きが残らない
+    expect(owed.blocksInputClose(GRACE)).toBe(false);
+    expect(owed.takeOwed()).toEqual([{ id: 'bash-1', taskType: 'local_bash' }]);
+  });
+
+  it('借りで控えている残りの長さを返す（猶予が過ぎたこと自体は出来事にならないので、待つ側はこの長さの後に判定し直す）', () => {
+    const { owed, advance } = clocked();
+    expect(owed.owedGraceLeftMs(GRACE)).toBe(0);
+    owed.noteTurnActivity();
+    owed.noteLiveSet([{ id: 'bash-1', taskType: 'local_bash' }]);
+    owed.noteTurnEnded();
+    owed.noteLiveSet([]);
+    advance(15_000);
+    expect(owed.owedGraceLeftMs(GRACE)).toBe(GRACE - 15_000);
+    advance(GRACE);
+    expect(owed.owedGraceLeftMs(GRACE)).toBe(0);
+  });
+
+  it('生きている背景処理の数は直前の一覧の数で、プロセスの起動で 0 へ戻る（クローンが入力を閉じる判定に使う）', () => {
+    const owed = new RunnerOwedWake();
+    expect(owed.liveCount).toBe(0);
+    owed.noteLiveSet([
+      { id: 'bash-1', taskType: 'local_bash' },
+      { id: 'agent-1', taskType: 'local_agent' },
+    ]);
+    expect(owed.liveCount).toBe(2);
+    owed.noteLiveSet([{ id: 'agent-1', taskType: 'local_agent' }]);
+    expect(owed.liveCount).toBe(1);
+    owed.resetLiveSet();
+    expect(owed.liveCount).toBe(0);
+  });
+});
+
 describe('owedWakeReopenedNudge', () => {
   it('id・種類・command・出力の置き場所を並べ、待たずに確かめて続けよと言う', () => {
     const text = owedWakeReopenedNudge([

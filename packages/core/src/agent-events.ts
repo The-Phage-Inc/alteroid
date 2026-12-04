@@ -117,6 +117,14 @@ interface AgentToolResult {
   type: 'tool_result';
   // 結果が答えた `tool_use` の id（#5086）。読めたものだけを並べ、読めなければ省く
   toolUseIds?: readonly string[];
+  /**
+   * 誰も拒否していないのに provider が取り消した呼び出しの id（`toolUseIds` の部分集合）。ターンの中断と、ホストが入力を閉じた後で
+   * フックに問い合わせられなかった取り消しの両方を含む（`claude-provider.ts` の `CLAUDE_CANCELLED_TOOL_RESULT_TEXT`）。
+   * 取り消しの文言が「利用者が拒否した」と読める provider だけが載せる。無ければ欄ごと省く。
+   */
+  providerCancelledToolUseIds?: readonly string[];
+  /** 作業者（Task）の中の結果なら、その Task を呼んだ tool_use の id。担当本人の結果は null。読めない provider は省く */
+  parentToolUseId?: string | null;
 }
 
 export interface AgentDelegationStarted {
@@ -164,6 +172,12 @@ interface AgentCompactionStarted {
   type: 'compaction_started';
 }
 
+// 送った入力（`AgentUserInput.id`）が会話に載った合図。provider が会話への取り込みを知らせられるときだけ出す
+interface AgentInputTaken {
+  type: 'input_taken';
+  id: string;
+}
+
 // 安全分類器などによる拒否の合図。`category` は provider が付けた分類（'cyber' 等）で、付かなければ null。
 // `fellBack` は降格して再試行した回（true）か、再試行せずに終わった回（false）か
 interface AgentRefusalEvent {
@@ -188,6 +202,8 @@ export interface AgentTurnEnded {
   requestStats?: AgentRequestStats;
   // provider が測ったそのターンの所要時間（#5086。SDK の `duration_ms` / `duration_api_ms`）。数値でなければ置かない（0 を埋めない）
   timing?: { durationMs?: number; durationApiMs?: number };
+  /** provider が名乗ったターンの終わり方（SDK の `terminal_reason`。'aborted_tools' など）。文字列でなければ置かない */
+  terminalReason?: string;
   id?: string;
   denials: readonly AgentPermissionDenial[];
 }
@@ -205,5 +221,6 @@ export type AgentEvent =
   | AgentBackgroundTasksEvent
   | AgentCompactionStarted
   | AgentCompactionEvent
+  | AgentInputTaken
   | AgentRefusalEvent
   | AgentTurnEnded;

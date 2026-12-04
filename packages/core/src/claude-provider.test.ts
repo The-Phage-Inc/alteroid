@@ -27,6 +27,7 @@ import {
   buildCloneSessionOptions,
   buildManagerSessionOptions,
   CLAUDE_PROVIDER,
+  CLAUDE_CANCELLED_TOOL_RESULT_TEXT,
   foldClaudeMessage,
   SUBAGENT_STOP_HOOK_TIMEOUT_SECONDS,
   withCliSessionEnv,
@@ -583,13 +584,198 @@ describe('foldClaudeMessage — rate_limit_event / stream_event / user', () => {
   it('道具の結果が返った user メッセージだけを写す（人間の発言のエコーは写さない）', () => {
     expect(
       only(sdk({ type: 'user', message: { content: [{ type: 'tool_result', content: 'ok' }] } })),
-    ).toEqual({ type: 'tool_result' });
+    ).toEqual({ type: 'tool_result', parentToolUseId: null });
 
     expect(
       foldClaudeMessage(
         sdk({ type: 'user', message: { content: [{ type: 'text', text: 'やって' }] } }),
       ),
     ).toEqual([]);
+  });
+
+  it('replay の echo（isReplay と uuid）は、会話に載った合図 input_taken になる', () => {
+    expect(
+      only(
+        sdk({
+          type: 'user',
+          isReplay: true,
+          uuid: 'u-1',
+          message: { content: [{ type: 'text', text: 'やって' }] },
+        }),
+      ),
+    ).toEqual({ type: 'input_taken', id: 'u-1' });
+  });
+
+  it('isReplay の無い user の echo や、uuid の読めない replay は input_taken にしない', () => {
+    const body = { content: [{ type: 'text', text: 'やって' }] };
+    expect(foldClaudeMessage(sdk({ type: 'user', uuid: 'u-1', message: body }))).toEqual([]);
+    expect(foldClaudeMessage(sdk({ type: 'user', isReplay: true, message: body }))).toEqual([]);
+    expect(
+      foldClaudeMessage(sdk({ type: 'user', isReplay: true, uuid: '', message: body })),
+    ).toEqual([]);
+  });
+
+  it('isReplay の無い tool_result は今までどおり tool_result になる', () => {
+    expect(
+      only(
+        sdk({
+          type: 'user',
+          uuid: 'u-2',
+          message: { content: [{ type: 'tool_result', tool_use_id: 't-1', content: 'ok' }] },
+        }),
+      ),
+    ).toEqual({ type: 'tool_result', toolUseIds: ['t-1'], parentToolUseId: null });
+  });
+
+  it('許可の判断ではない理由で取り消された結果（誰も拒否していない。ターンの中断と、入力を閉じた後のフックの不通）の id を、拒否とは別に運ぶ', () => {
+    expect(
+      only(
+        sdk({
+          type: 'user',
+          parent_tool_use_id: 'toolu_task',
+          message: {
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: 'toolu_a',
+                is_error: true,
+                content: CLAUDE_CANCELLED_TOOL_RESULT_TEXT,
+              },
+              {
+                type: 'tool_result',
+                tool_use_id: 'toolu_b',
+                is_error: true,
+                content: [{ type: 'text', text: CLAUDE_CANCELLED_TOOL_RESULT_TEXT }],
+              },
+              { type: 'tool_result', tool_use_id: 'toolu_c', content: 'ok' },
+            ],
+          },
+        }),
+      ),
+    ).toEqual({
+      type: 'tool_result',
+      toolUseIds: ['toolu_a', 'toolu_b', 'toolu_c'],
+      providerCancelledToolUseIds: ['toolu_a', 'toolu_b'],
+      parentToolUseId: 'toolu_task',
+    });
+  });
+
+  it('記憶の機能が足す付け足し（Note: …）が後ろに付いた取り消しも、取り消しとして運ぶ', () => {
+    const withMemoryNote =
+      `${CLAUDE_CANCELLED_TOOL_RESULT_TEXT}\n\nNote: The user's next message may contain a correction or preference. ` +
+      "Pay close attention — if they explain what went wrong or how they'd prefer you to work, consider saving that to memory for future sessions.";
+    expect(
+      only(
+        sdk({
+          type: 'user',
+          message: {
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: 'toolu_a',
+                is_error: true,
+                content: withMemoryNote,
+              },
+              {
+                type: 'tool_result',
+                tool_use_id: 'toolu_b',
+                is_error: true,
+                content: [{ type: 'text', text: withMemoryNote }],
+              },
+            ],
+          },
+        }),
+      ),
+    ).toEqual({
+      type: 'tool_result',
+      toolUseIds: ['toolu_a', 'toolu_b'],
+      providerCancelledToolUseIds: ['toolu_a', 'toolu_b'],
+      parentToolUseId: null,
+    });
+  });
+
+  it('許可の拒否（別の文）・is_error の無い同じ文・途中に同じ文を含む失敗は、取り消しとして運ばない', () => {
+    expect(
+      only(
+        sdk({
+          type: 'user',
+          message: {
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: 'toolu_denied',
+                is_error: true,
+                content:
+                  'Permission for this action was denied by the Claude Code auto mode classifier.',
+              },
+              {
+                type: 'tool_result',
+                tool_use_id: 'toolu_quoted',
+                content: CLAUDE_CANCELLED_TOOL_RESULT_TEXT,
+              },
+              {
+                type: 'tool_result',
+                tool_use_id: 'toolu_rejected',
+                is_error: true,
+                content:
+                  "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed.",
+              },
+              {
+                type: 'tool_result',
+                tool_use_id: 'toolu_quoted_inside',
+                is_error: true,
+                content: `Exit code 1\n${CLAUDE_CANCELLED_TOOL_RESULT_TEXT}`,
+              },
+            ],
+          },
+        }),
+      ),
+    ).toEqual({
+      type: 'tool_result',
+      toolUseIds: ['toolu_denied', 'toolu_quoted', 'toolu_rejected', 'toolu_quoted_inside'],
+      parentToolUseId: null,
+    });
+  });
+});
+
+describe('replay-user-messages は担当の CLI にだけ渡る', () => {
+  it('担当の options は replay-user-messages を載せ、クローンの options は載せない', () => {
+    const manager = buildManagerSessionOptions({
+      model: 'opus',
+      permissionMode: DEFAULT_PERMISSION_MODE,
+      systemPromptAppend: '追記',
+      workerAgentName: WORKER_AGENT_NAME,
+      workerPrompt: '作業者のプロンプト',
+      workerModel: 'sonnet',
+      cwd: '/work',
+      env: {},
+      sessionStore: undefined as never,
+      canUseTool: undefined as never,
+      onPostToolUse: () => ({ kind: 'continue' as const }),
+      onPostToolUseFailure: () => {},
+      onPreCompact: () => {},
+      onSubagentStop: () => ({ kind: 'continue' as const }),
+      onStop: () => {},
+      onPreToolUse: () => ({ kind: 'continue' as const }),
+      onPermissionDenied: async () => ({ kind: 'no-retry' as const }),
+      managerAutoMemoryEnabled: false,
+    });
+    expect(manager.extraArgs).toEqual({ 'replay-user-messages': null });
+
+    const clone = buildCloneSessionOptions({
+      model: 'fable',
+      permissionMode: DEFAULT_PERMISSION_MODE,
+      mcpServer,
+      systemPrompt: 'システムプロンプト',
+      env: {},
+      resume: null,
+      onPreCompact: () => {},
+      onPostToolUse: () => {},
+      onPostToolUseFailure: () => {},
+      onPreToolUse: () => ({ kind: 'continue' }),
+      onSubagentStop: () => {},
+    });
+    expect(clone.extraArgs).toBeUndefined();
   });
 });
 
@@ -2955,6 +3141,9 @@ describe('返す options の全体（キーと値・キーの順）を固定す�
           "project",
           "local"
         ],
+        "extraArgs": {
+          "replay-user-messages": null
+        },
         "skills": "all",
         "env": {
           "CLAUDE_CODE_NO_MODEL_FALLBACK": "1",

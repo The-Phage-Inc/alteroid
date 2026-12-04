@@ -105,6 +105,13 @@ import {
   failedContextUsageObservation,
 } from './context-usage.js';
 import { controlRequestWithin, SESSION_ALLOW_RULES_TIMEOUT_MS } from './control-deadline.js';
+import { excerptLine } from './excerpt.js';
+import {
+  RunnerInputReceipts,
+  UNTAKEN_INPUT_NOTICE_MS,
+  type UntakenInput,
+  type WatchUptake,
+} from './runner-input-receipts.js';
 import type { DeniedRecord } from './denial-shape.js';
 import { buildDenialInputHead, matchInputOf, redactErrorText } from './denial-input-head.js';
 import {
@@ -265,6 +272,7 @@ import { RunnerSubagentStopObserver } from './runner-subagent-stop.js';
 import { owedWakeReopenedNudge, RunnerOwedWake } from './runner-owed-wake.js';
 import { RunnerDenialJudge } from './runner-denial-judge.js';
 import { RunnerDenialNotice } from './runner-denial-notice.js';
+import { ProviderCancelledCalls, type RunnerClosingState } from './provider-cancelled-calls.js';
 import { RunnerFailureClassifier, resultTextOf } from './runner-failure-classify.js';
 import { RunnerReportEmitter, isParentGone, reportText } from './runner-report-emit.js';
 import { RunnerScratchTick } from './runner-scratch-tick.js';
@@ -601,6 +609,9 @@ export interface RunnerHostOptions {
   idleCliReleaseAfterMs?: number;
   // 上の判定の周期。既定は `IDLE_CLI_RELEASE_CHECK_INTERVAL_MS`。試験が短くするための口
   idleCliReleaseCheckIntervalMs?: number;
+  // 背景処理の完了で CLI が起こすはずのターンを待って、入力を閉じる（手の空いた CLI の畳み・鍵の付け替えの畳み直し）のを控える長さ。
+  // 既定は `INPUT_CLOSE_OWED_WAKE_GRACE_MS`。試験が短くするための口
+  inputCloseOwedWakeGraceMs?: number;
   handOverResumeConfigDirFn?: HandOverResumeConfigDir;
   handOverMcpConfigDirFn?: HandOverResumeConfigDir;
   // 委譲の CLI の MCP 設定を置く親と、その掃き（`scratchSweep` の周期）の親。既定は `tmpdir()`。試験が本物の /tmp に触れないための口
@@ -610,6 +621,8 @@ export interface RunnerHostOptions {
   contextUsageTimeoutMs?: number;
   // 一時規則（#4905）の置き直しを待つ期限。既定は `SESSION_ALLOW_RULES_TIMEOUT_MS`。試験が短くするための口
   sessionAllowRulesTimeoutMs?: number;
+  // 担当へ渡した指示が会話に載った印を待つ期限。既定は `UNTAKEN_INPUT_NOTICE_MS`。試験が短くするための口
+  untakenInputNoticeMs?: number;
   readCgroupEventCountersFn?: () => Promise<CgroupEventCounters>;
   /**
    * 器の pids（cgroup の `pids.current` / `pids.max`）を読む口。渡したときだけ、上限に近い器の担当に道具の結果へ知らせを添える
@@ -661,6 +674,8 @@ export interface RunnerHost {
     managerId: string,
     text: string,
     attachments?: readonly RunnerAttachment[],
+    /** 真なら alteroid だけで組んだ1通（{@link AgentUserInput.synthetic}）。 */
+    synthetic?: boolean,
   ): Promise<boolean>;
   answer(managerId: string, answer: RunnerAnswerCommand): Promise<RunnerAnswerOutcome>;
   /** `keepPeers`: 鍵の付け替えのための畳み。peer を閉じずに預け、同じ担当の resume で引き継ぐ（#4734）。 */
@@ -738,6 +753,10 @@ const PID_OWNER_MANAGER_ID_CAP = 4096;
 
 // 回収の掃除（`RECLAIM_SWEEP_INTERVAL_MS`）より粗くてよい: 畳む判定は分の単位の期限で、毎回 pids を読み直すため
 const IDLE_CLI_RELEASE_CHECK_INTERVAL_MS = 60_000;
+
+// 背景処理が終わってから CLI が完了の知らせでターンを起こすまでを待つ長さ（`RunnerOwedWake#blocksInputClose`）。手の空いた CLI の畳みと鍵の付け替えの畳み直しで共有する。
+// 起こすのは本体の中ですぐ（秒の単位）なので、判定の周期と同じ1分あれば足りる。長くしても閉じるのが遅れるだけで、知らせは失わない
+const INPUT_CLOSE_OWED_WAKE_GRACE_MS = 60_000;
 // 畳んだ CLI の生ログの写しの置き場の頭（`RunnerSession#copyTranscriptInResumeConfigDir`）
 const RELEASED_TRANSCRIPT_DIR_PREFIX = 'alteroid-released-transcript-';
 
@@ -829,10 +848,12 @@ type RunnerSessionOverrides = Pick<
   | 'handOverMcpConfigDirFn'
   | 'contextUsageTimeoutMs'
   | 'sessionAllowRulesTimeoutMs'
+  | 'untakenInputNoticeMs'
   | 'rescueMaxWorktrees'
   | 'readCgroupEventCountersFn'
   | 'finishUnpushedWorkFn'
   | 'workerToolWatchClock'
+  | 'inputCloseOwedWakeGraceMs'
 >;
 
 class Host implements RunnerHost {
@@ -988,10 +1009,12 @@ class Host implements RunnerHost {
       handOverMcpConfigDirFn: options.handOverMcpConfigDirFn,
       contextUsageTimeoutMs: options.contextUsageTimeoutMs,
       sessionAllowRulesTimeoutMs: options.sessionAllowRulesTimeoutMs,
+      untakenInputNoticeMs: options.untakenInputNoticeMs,
       rescueMaxWorktrees: options.rescueMaxWorktrees,
       readCgroupEventCountersFn: options.readCgroupEventCountersFn,
       finishUnpushedWorkFn: options.finishUnpushedWorkFn,
       workerToolWatchClock: options.workerToolWatchClock,
+      inputCloseOwedWakeGraceMs: options.inputCloseOwedWakeGraceMs,
     });
     this.#delegationSubreaper = options.delegationSubreaper;
     this.#doneTreeReapAfterMs = options.doneTreeReapAfterMs;
@@ -1926,7 +1949,14 @@ class Host implements RunnerHost {
             const input = placing instanceof Promise ? await placing : placing;
             // 置いている間に畳まれたら積まずに畳み待ちへ落ちる: `push()` は畳み済みなら黙って捨てるので、成功と答えると追加の一言が誰にも届かないため
             if (!current.stopping && this.#sessions.get(command.managerId) === current) {
-              current.push(input.text, input.images);
+              // `send` と同じく見張る: デーモンが resume の口で生きたセッションへ合流させた一言も、依頼者の言葉なら外からの指示のため（合図は見張らない）
+              current.push(
+                input.text,
+                input.images,
+                command.messageSynthetic === true
+                  ? { synthetic: true }
+                  : { watchUptake: { excerpt: excerptLine(input.text, UNTAKEN_EXCERPT_CHARS) } },
+              );
               return { cwd: current.cwd, reusedLiveSession: true, ...this.#generationOf(current) };
             }
           }
@@ -1984,6 +2014,7 @@ class Host implements RunnerHost {
           resumeInput?.images,
           command.subagents,
           command.peers,
+          command.messageSynthetic === true,
         );
         if (parked !== undefined) session.releaseAdoptedPeers();
       } catch (error) {
@@ -2011,6 +2042,7 @@ class Host implements RunnerHost {
     managerId: string,
     text: string,
     attachments?: readonly RunnerAttachment[],
+    synthetic?: boolean,
   ): Promise<boolean> {
     const session = this.#sessions.get(managerId);
     // 畳み中は積まず `false` を返す: `push()` は黙って捨てるので、`true` を返すと誰にも読まれない本文が 200 で返るため
@@ -2018,7 +2050,14 @@ class Host implements RunnerHost {
     const placing = this.#attachmentInput(managerId, text, attachments);
     const input = placing instanceof Promise ? await placing : placing;
     if (session.stopping || this.#sessions.get(managerId) !== session) return false;
-    session.push(input.text, input.images);
+    // 依頼者の言葉を含む外からの指示だけを見張る: runner 自身の催促や引き継ぎ、alteroid だけで組んだ合図（synthetic）は、載らなくてもクローンが送り直して直す話ではないため
+    session.push(
+      input.text,
+      input.images,
+      synthetic === true
+        ? { synthetic: true }
+        : { watchUptake: { excerpt: excerptLine(input.text, UNTAKEN_EXCERPT_CHARS) } },
+    );
     return true;
   }
 
@@ -2630,6 +2669,9 @@ interface RunnerSessionOptions {
   contextUsageTimeoutMs?: number;
   // 一時規則（#4905）の置き直しを待つ期限。既定は `SESSION_ALLOW_RULES_TIMEOUT_MS`。試験が短くするための口
   sessionAllowRulesTimeoutMs?: number;
+  untakenInputNoticeMs?: number;
+  /** `RunnerHostOptions#inputCloseOwedWakeGraceMs`。既定は `INPUT_CLOSE_OWED_WAKE_GRACE_MS`。 */
+  inputCloseOwedWakeGraceMs?: number;
   readCgroupEventCountersFn?: () => Promise<CgroupEventCounters>;
   rescueMaxWorktrees?: number;
   /** 器の pids と、器の上の担当の本数。渡されたときだけ、上限に近ければ道具の結果へ知らせを添える。 */
@@ -2641,6 +2683,8 @@ interface RunnerSessionOptions {
   ) => { id: string; chars: number };
   finishUnpushedWorkFn?: (options?: { signal?: AbortSignal }) => Promise<UnpushedWorkResult>;
 }
+
+const UNTAKEN_EXCERPT_CHARS = 80;
 
 // `manager.ts` の定数と共有しない: `runner.ts` → `manager.ts` の逆向き import を増やさないため
 const FINISH_UNPUSHED_WORK_TIMEOUT_MS = 5_000;
@@ -2729,6 +2773,8 @@ class RunnerSession {
   // 閉じる前の最後の待ち（`#closeContextUsage`）を抜けた後は true。以後に届いた `turn_ended` は観測を積まない（積むと、閉じたセッションへ聞いて偽の失敗の行になる）
   #contextUsageClosed = false;
   readonly #sessionAllowRulesTimeoutMs: number;
+  readonly #inputReceipts: RunnerInputReceipts;
+  readonly #untakenInputNoticeMs: number;
   readonly #rescueMaxWorktrees: number | undefined;
   readonly #readCgroupEventCountersFn: () => Promise<CgroupEventCounters>;
   readonly #pidsPressureFn: (() => Promise<PidsPressureReading | undefined>) | undefined;
@@ -2766,6 +2812,12 @@ class RunnerSession {
   #idleRelease: 'none' | 'closing' | 'released' | 'reopening' = 'none';
   /** 生ログを写せずに畳むのを見送った担当。以後は畳まない: 毎周期試して同じ note を出し続けないため。 */
   #idleReleaseRefused = false;
+  /** 入力を閉じる判定（`#atInputCloseBoundary`）で、背景処理の完了で CLI が起こすはずのターンを待つ長さ。 */
+  readonly #inputCloseOwedWakeGraceMs: number;
+  /** 借りの猶予が過ぎたら入力の読み手を起こし直すタイマー（`#wakeAfterOwedGrace`）。重ねて張らない。 */
+  #owedGraceWakeTimer: ReturnType<typeof setTimeout> | undefined;
+  /** provider が許可の判断ではない理由で取り消した呼び出しの記録と、担当への言い直し。 */
+  readonly #cancelledCalls = new ProviderCancelledCalls();
   /**
    * 畳んだ CLI の生ログの写し（runner だけが読める置き場）。resume の一時ディレクトリの生ログは CLI が終わると SDK が消すので、畳む前に写す。
    * 中身を持ち続けない: 長く手が空く担当ほど溜まり、CLI を畳んで空けた分をメモリで食うため。開き直すときに読み、畳み終えたら消す。
@@ -2992,6 +3044,14 @@ class RunnerSession {
     this.#contextUsageTimeoutMs = options.contextUsageTimeoutMs ?? CONTEXT_USAGE_READ_TIMEOUT_MS;
     this.#sessionAllowRulesTimeoutMs =
       options.sessionAllowRulesTimeoutMs ?? SESSION_ALLOW_RULES_TIMEOUT_MS;
+    this.#untakenInputNoticeMs = options.untakenInputNoticeMs ?? UNTAKEN_INPUT_NOTICE_MS;
+    this.#inputCloseOwedWakeGraceMs =
+      options.inputCloseOwedWakeGraceMs ?? INPUT_CLOSE_OWED_WAKE_GRACE_MS;
+    this.#inputReceipts = new RunnerInputReceipts({
+      noticeMs: this.#untakenInputNoticeMs,
+      isStopped: () => this.#sdkSession.stopped,
+      onUntaken: (input) => this.#noteUntakenInput(input),
+    });
     this.#rescueMaxWorktrees = options.rescueMaxWorktrees;
     this.#readCgroupEventCountersFn =
       options.readCgroupEventCountersFn ?? (() => readCgroupEventCounters());
@@ -3030,6 +3090,7 @@ class RunnerSession {
     images?: readonly AgentInputImage[],
     subagents?: readonly SubagentTranscriptSeed[],
     peers?: readonly (PeerRolloutSeed & { provider: string })[],
+    messageSynthetic = false,
   ): void {
     this.#resumeState.beginResume(sessionId, entries, subagents);
     // peer の分は `#resumeState` に入れない: 主の `load()` で使い切る材料ではなく、`peer_reply` が来た回に戻す（置き場が資格の状態に依るため）
@@ -3037,7 +3098,7 @@ class RunnerSession {
       if (peer.provider !== 'codex') continue;
       this.#peerSeeds.set(peer.peerId, peer);
     }
-    if (message !== undefined) this.push(message, images);
+    if (message !== undefined) this.push(message, images, { synthetic: messageSynthetic === true });
     this.#open(sessionId);
   }
 
@@ -3068,6 +3129,8 @@ class RunnerSession {
         return command === undefined ? [] : [command];
       }),
       ...(this.#tokenFingerprint === undefined ? {} : { tokenFingerprint: this.#tokenFingerprint }),
+      // 入力を閉じる境界（`#atInputCloseBoundary`）と同じ判定をデーモンへ出す（#6918）: `status` は CLI が自分で起こしたターンの間も `done` のまま
+      cliTurnOpen: this.#owedWake.blocksInputClose(this.#inputCloseOwedWakeGraceMs),
       classifierDenials: this.#denialStreaks.overLimit(),
       ...this.#pendingPeerApprovalsState(),
     };
@@ -3088,11 +3151,18 @@ class RunnerSession {
   }
 
   // 作業者の完了を契機に呼ばない: 同一の query ストリームで完了が現れるので、呼ぶと SDK の自己継続と二重にターンが回るため
-  push(text: string, images?: readonly AgentInputImage[]): void {
+  // `synthetic` は alteroid だけで組んだ1通のときだけ真（{@link AgentUserInput.synthetic}）。既定を偽にする: 依頼者の言葉を synthetic に数えると、auto mode の分類器がその依頼を利用者の発言として扱わなくなるため
+  push(
+    text: string,
+    images?: readonly AgentInputImage[],
+    options: { synthetic?: boolean; watchUptake?: WatchUptake } = {},
+  ): void {
     if (this.#sdkSession.stopped) return;
+    const stamped = this.#inputReceipts.stamp(text, images, options.watchUptake);
     this.#sdkSession.enqueueInput(
-      images === undefined || images.length === 0 ? { text } : { text, images },
+      options.synthetic === true ? { ...stamped, synthetic: true } : stamped,
     );
+    this.#cancelledCalls.noteInput(options.synthetic === true);
     this.#sdkSession.setStatus('running');
     this.#sdkSession.wakeInput();
     // 手が空いて CLI を畳んでいた担当は、ここで開き直す（背景処理の完了・peer の知らせもこの口を通る）
@@ -3317,6 +3387,7 @@ class RunnerSession {
     } = {},
   ): Promise<void> {
     this.#sdkSession.markStopped();
+    this.#inputReceipts.clear();
     // 預け終えるまでの間に届く背景 peer の止まりどころは、捨てずに預かる（下の `parked = true` で降ろす）
     const parking =
       options.keepPeers === true &&
@@ -3420,6 +3491,19 @@ class RunnerSession {
     });
   }
 
+  #noteUntakenInput(input: UntakenInput): void {
+    const minutes = Math.max(1, Math.round(this.#untakenInputNoticeMs / 60_000));
+    this.#emit({
+      type: 'note',
+      managerId: this.#id,
+      text:
+        `${input.deliveredAt.toISOString()} に担当へ渡した指示（抜粋: 「${input.excerpt}」）が、${minutes} 分たっても担当の会話に載っていない` +
+        '（CLI が本文を会話へ取り込んだ印が来ていない）。担当はこの指示を読んでいない恐れがある。' +
+        'manager_report で担当の様子を見て、読んでいなければ同じ本文を manager_send で送り直すこと（新しい委譲は立てない）。',
+      notifyClone: true,
+    });
+  }
+
   // この担当の note を出す。追加の欄（notifyClone・stall・workerLimit など）を持つ note は `#emit` を直に呼ぶ
   #note(text: string): void {
     this.#emit({ type: 'note', managerId: this.#id, text });
@@ -3488,6 +3572,7 @@ class RunnerSession {
    * 手の空いた担当の CLI は次の入力を待って生き続け、その木（CLI 本体・MCP サーバー・時間切れで背景に回った Bash・切り離した試験やサーバー）は
    * 回収から生きた委譲として守られる。担当が名簿に居る限り器の pids を占め続け、#5157 の期限（CLI が終わってから数える）も始まらないため。
    * 背景処理・peer・確認待ちの在る担当は畳まない: 完了の知らせを受け取る CLI が居なくなるため。
+   * 背景処理の完了で CLI が自分で起こしたターン（とその直前）も畳まない（`#atInputCloseBoundary`）。
    */
   releaseCliIfIdle(now: number, afterMs: number): boolean {
     if (this.#idleRelease !== 'none' || this.#idleReleaseRefused) return false;
@@ -3506,7 +3591,7 @@ class RunnerSession {
       !this.#sdkSession.stopped &&
       !this.#sdkSession.wantsTokenRecycle &&
       this.#sdkSession.status === 'done' &&
-      this.#atTokenRecycleBoundary() &&
+      this.#atInputCloseBoundary() &&
       (this.#peerBroker?.backgroundTasks().length ?? 0) === 0 &&
       (this.#peerBroker?.pendingApprovals().length ?? 0) === 0 &&
       this.#peerNotices.length === 0
@@ -3616,6 +3701,8 @@ class RunnerSession {
     // 「whenever the session's CLI process (re)starts」[sdk-verbatim SDKBackgroundTasksChangedMessage] に対応するのはここで、`init` ではない: `init` はターンの頭ごとに来るだけのため
     this.#sdkSession.resetLiveBackgroundTasks();
     this.#nonWorkerTaskIds.clear();
+    // 前のプロセスのターンの開きを持ち越さない（#6919 の案A）: 世代を進めてから畳んだ回は、古い読み手が `#read` の外し（世代が古い）を通らないため
+    this.#owedWake.noteProcessEnded();
     const generation = this.#sdkSession.generation;
     const session = this.#driver.open(this.#buildSpec(resume));
     this.#sdkSession.open(session, this.#read(session, generation));
@@ -4413,13 +4500,14 @@ class RunnerSession {
       if (generation !== this.#sdkSession.generation) return;
       const next = this.#sdkSession.dequeueInput();
       if (next !== undefined) {
+        this.#inputReceipts.delivered(next);
         yield next;
         continue;
       }
       if (this.#sdkSession.stopped) return;
       // `#stopped` に相乗りしない: runner セッション全体の停止で、混ぜるとトークンを回したらマネージャーが止まるため
       // `#read` は `#endedInputForTokenRotation` だけを見る: 意図（`#recycleForToken`）と混ぜると、SDK 自身の閉じを畳み直しと誤認して嘘の `note` を出すため
-      if (this.#sdkSession.wantsTokenRecycle && this.#atTokenRecycleBoundary()) {
+      if (this.#sdkSession.wantsTokenRecycle && this.#atInputCloseBoundary()) {
         // 入力を閉じる（CLI が終わる）前に、走っている文脈占有の観測の完了を待つ（取り消さない）。待つ間に境界が崩れうるので、待ったら判定からやり直す
         if (this.#contextUsagePending > 0) {
           await this.#whenContextUsageIdle();
@@ -4455,26 +4543,58 @@ class RunnerSession {
           return;
         }
       }
+      // 畳み直しを借りの猶予だけが止めているなら、猶予が過ぎた所で判定し直す: 過ぎたこと自体は出来事にならず、誰も起こさないため
+      if (this.#sdkSession.wantsTokenRecycle) this.#wakeAfterOwedGrace();
       await this.#sdkSession.waitForInput();
     }
   }
 
-  #atTokenRecycleBoundary(): boolean {
+  /**
+   * runner が自分から CLI の入力を閉じてよい境界（鍵の付け替えの畳み直しと、手の空いた CLI の畳みの両方がここを通る）。
+   *
+   * `status` だけで判じない: CLI が背景処理の完了の知らせで自分から起こしたターンの間も `done` のまま（`running` へ戻すのは
+   * `push()` と確認への答えだけ）。そのターンの途中で入力を閉じると、本体はターンを最後まで回すが、以後の道具の呼び出しは
+   * PreToolUse のフックを runner へ問い合わせられず（"Tool permission stream closed before response received"）、ターンを止めない
+   * まま1件ずつ "The user doesn't want to take this action right now…" で取り消される。読むだけの道具も例外ではなく、担当は
+   * それを利用者の拒否と読んで止まる（2026-12-02 10:00〜12:30Z、5本以上の担当で観測）。だから CLI のターンの開きと、
+   * 背景処理の完了で CLI が起こすはずのターン（借り）を `RunnerOwedWake#blocksInputClose` から読む。
+   * `status !== 'running'` も残す: `push()` した入力を CLI がまだ読んでおらず、ターンの頭（`init`）がまだ来ていない間を守るため。
+   */
+  #atInputCloseBoundary(): boolean {
     return (
       this.#sdkSession.status !== 'running' &&
+      !this.#owedWake.blocksInputClose(this.#inputCloseOwedWakeGraceMs) &&
       this.#pending.length === 0 &&
       this.#sdkSession.liveBackgroundTasks.length === 0 &&
       this.#resumeState.sessionId !== undefined
     );
   }
 
+  #wakeAfterOwedGrace(): void {
+    if (this.#owedGraceWakeTimer !== undefined) return;
+    const left = this.#owedWake.owedGraceLeftMs(this.#inputCloseOwedWakeGraceMs);
+    if (left <= 0) return;
+    const timer = setTimeout(() => {
+      this.#owedGraceWakeTimer = undefined;
+      this.#sdkSession.wakeInput();
+    }, left);
+    timer.unref?.();
+    this.#owedGraceWakeTimer = timer;
+  }
+
   // `generation` で古い読み手を止める: 作り直しの後に、畳まれた古いストリームの `for await` が失敗でも完了でもないのに `#finish` するのを防ぐため
   async #read(session: AgentManagerSession, generation: number): Promise<void> {
     try {
-      // 畳まれた世代の出来事を新しい世代へ通さない: 古い `result` の累積が新しい世代の累積の後ろに届くと、台帳で逆順になり過大に数えるため
-      await session.readEvents((event) =>
-        generation !== this.#sdkSession.generation ? Promise.resolve() : this.#apply(event),
-      );
+      try {
+        // 畳まれた世代の出来事を新しい世代へ通さない: 古い `result` の累積が新しい世代の累積の後ろに届くと、台帳で逆順になり過大に数えるため
+        await session.readEvents((event) =>
+          generation !== this.#sdkSession.generation ? Promise.resolve() : this.#apply(event),
+        );
+      } finally {
+        // CLI のプロセスが終わった: そのターンも終わっている（#6919 の案A）。`turn_ended` を出さずに落ちた・閉じた回でも開きを外す。
+        // 世代が古ければ外さない: 新しい世代のプロセスがもう開いていて、その開きを消すため
+        if (generation === this.#sdkSession.generation) this.#owedWake.noteProcessEnded();
+      }
       if (this.#sdkSession.stopped || generation !== this.#sdkSession.generation) return;
       // `#recycleForToken` で判定しない: あれは意図でしかなく、SDK 自身の閉じを畳み直しと誤認して嘘の `note` を出し、答えていない確認を道連れに開き直すため
       // この分岐を `#finish('done', …)` より前に置く: 畳み直しの正常な閉じが `done` の報告に化けるため
@@ -4567,7 +4687,7 @@ class RunnerSession {
       ...(nudge ? [WORKER_LIMIT_REOPENED_NUDGE] : []),
       ...(owed.length === 0 ? [] : [owedWakeReopenedNudge(owed)]),
     ];
-    if (nudges.length > 0) this.push(nudges.join('\n\n'));
+    if (nudges.length > 0) this.push(nudges.join('\n\n'), undefined, { synthetic: true });
   }
 
   #markProgressed(): void {
@@ -4604,13 +4724,11 @@ class RunnerSession {
       this.#sdkSession.teardownForRecreate();
       this.#resumeState.discardForRecreate();
       // 前の器へ向けた入力を捨てない: 人間やクローンがちょうど送った指示だけが消えるため
-      return this.#sdkSession
-        .drainInput()
-        .map((message) => message.text)
-        .filter((text) => text.length > 0);
+      return this.#sdkSession.drainInput().filter((message) => message.text.length > 0);
     },
     pushHandoff: (input) => {
-      this.push(handoffPrompt(input));
+      // 画像は引き継がない（今までも本文だけ）。印だけ持ち越す
+      this.push(handoffPrompt(input), undefined, { synthetic: input.synthetic === true });
     },
     openSession: () => {
       this.#open();
@@ -4671,8 +4789,18 @@ class RunnerSession {
       }
 
       case 'text_delta':
-      case 'tool_result':
         return;
+
+      case 'input_taken': {
+        this.#inputReceipts.taken(event.id);
+        return;
+      }
+
+      case 'tool_result': {
+        const record = this.#cancelledCalls.noteToolResult(event, this.#closingState());
+        if (record !== undefined) this.#note(record);
+        return;
+      }
 
       case 'compaction':
         return;
@@ -4681,8 +4809,10 @@ class RunnerSession {
       case 'compaction_started':
         return;
 
-      // 拒否の合図は委譲層では見ない: 数えて開き直すのはクローン層の仕事で、作業者のセッションは使い捨てのため
+      // 拒否の合図で開き直さない: 数えて開き直すのはクローン層の仕事で、作業者のセッションは使い捨てのため
+      // 降格して再試行した回だけは控える: 応答の差し替えで走りかけの道具が取り消されうるので、取り消しの記録の材料になるため
       case 'refusal':
+        this.#cancelledCalls.noteRefusal(event.fellBack);
         return;
 
       case 'turn_ended': {
@@ -4767,6 +4897,13 @@ class RunnerSession {
     // 成否で絞らない: 失敗で終わったターンでも、CLI が完了の知らせを読んだことに変わりはないため
     this.#owedWake.noteTurnEnded();
 
+    // ターンの頭で畳む（成否で絞らない）: 下の早い return の枝でも、前のターンの取り消しを次のターンへ持ち越さないため
+    const cancelledAtEnd = this.#cancelledCalls.takeAtTurnEnd(
+      event.terminalReason,
+      this.#closingState(),
+    );
+    if (cancelledAtEnd.record !== undefined) this.#note(cancelledAtEnd.record);
+
     // ターンの区切りで必ず畳む: 持ち越すと前のターンの本文が次の報告に混ざり、言っていないことを言ったことになるため
     const {
       said,
@@ -4831,7 +4968,27 @@ class RunnerSession {
       liveBackground,
       outbox,
     });
+    // 報告を出した後に入れる: 先に入れると `push` が `running` にして、このターンの報告が「まだ走っている」形で出るため
+    if (cancelledAtEnd.nudge !== undefined) {
+      this.push(cancelledAtEnd.nudge, undefined, { synthetic: true });
+    }
     return;
+  }
+
+  #closingState(): RunnerClosingState {
+    if (this.#sdkSession.stopped) return 'stopping';
+    // 閉じた後を先に読む: 鍵の付け替えは閉じた時点で `wantsTokenRecycle` が下り、手の空いた畳みは CLI が終わるまで `closing` のままのため
+    switch (this.#sdkSession.inputClosedFor) {
+      case 'token-rotation':
+        return 'input-closed-token-rotation';
+      case 'idle-release':
+        return 'input-closed-idle-release';
+      default:
+        break;
+    }
+    if (this.#idleRelease === 'closing') return 'idle-release';
+    if (this.#sdkSession.wantsTokenRecycle) return 'token-rotation';
+    return undefined;
   }
 
   /**
@@ -5151,6 +5308,8 @@ class RunnerSession {
       'alteroid が自動で送った知らせである（#4123）。背景へ回した peer（Codex）が止まりどころに来た。' +
         '続けるなら peer_reply、確認待ちなら peer_approve で答えること。\n\n' +
         bodies.join('\n\n---\n\n'),
+      undefined,
+      { synthetic: true },
     );
   }
 
@@ -5166,6 +5325,8 @@ class RunnerSession {
       this.push(
         'alteroid が自動で送った知らせである（#1554）。作業者は打ち切られていて、' +
           `自分では再開しない。\n\n${body}`,
+        undefined,
+        { synthetic: true },
       );
       return;
     }
@@ -5174,6 +5335,8 @@ class RunnerSession {
       this.push(
         'alteroid が自動で送った知らせである。この背景処理を起こした作業者は既に終わっていて、' +
           `完了の知らせを受け取る者が居ない。\n\n${body}`,
+        undefined,
+        { synthetic: true },
       );
       return;
     }
@@ -5184,6 +5347,8 @@ class RunnerSession {
       'alteroid が自動で送った知らせである（#1554）。背景処理が終わった。打ち切られた作業者の分は、' +
         '作業者が自分では再開しない。終わった作業者の分は、この背景処理を起こした作業者が既に終わっていて、' +
         `完了の知らせを受け取る者が居ない。\n\n${body}`,
+      undefined,
+      { synthetic: true },
     );
   }
 
@@ -5256,6 +5421,7 @@ class RunnerSession {
     options: { selfFenced?: true; systemError?: SystemErrorFacts } = {},
   ): Promise<void> {
     this.#sdkSession.markStopped();
+    this.#inputReceipts.clear();
     // 確認待ちの間に溜めた背景 peer の知らせは、下の `#settleAll` が捨てる前に閉じの集めへ移す（#6123）
     if (this.#peerBinding !== undefined) this.#holdPeerNotices(this.#peerBinding);
     // 量をここでも1行にまとめる: `stop()` は `#finish` を通らず、片方だけにすると存在は残るが量だけが失われ、落ちていることに気づく手がかりが出力に無いため
@@ -5315,6 +5481,10 @@ class RunnerSession {
   ): Promise<AgentPermissionDecision> {
     const { toolName, input, kind, signal, reason } = permission;
     this.#markProgressed();
+    // peer の確認は数えない: 担当のターンの取り消しと照らすのは担当自身の確認だけのため
+    if (source === undefined && permission.toolUseId !== undefined) {
+      this.#cancelledCalls.noteAsk(permission.toolUseId, signal);
+    }
     // 再送では新しい待ちを積まず同じ結果を返す: 二重に消費されると片方が永久に返らないため
     // peer の確認は id に出所を前置する: マネージャー自身の確認の id と混ざらないため
     const rawId = permission.requestId ?? randomUUID();

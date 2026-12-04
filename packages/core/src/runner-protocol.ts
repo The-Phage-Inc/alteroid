@@ -7,6 +7,7 @@ import { cgroupEventsDeltaSchema } from './cgroup-events.js';
 import type { ClassifierDenialOverLimit } from './classifier-denial-streak.js';
 import { CREDENTIAL_NAME_MAX_LENGTH } from './credentials.js';
 import { excerptLine } from './excerpt.js';
+import { isPidsUnderPressure } from './manager-auto-fold.js';
 import type { McpServers } from './mcp-servers.js';
 import type { RunnerPlugin as RunnerPluginPush } from './plugins.js';
 import { type RunnerRevisionReport } from './revision.js';
@@ -85,12 +86,27 @@ export const runnerManagerStateSchema = z.object({
    */
   detachedProcesses: z.number().int().nonnegative().optional(),
   /**
+   * 委譲の木（tini・CLI・子孫・切り離したもの・ゾンビ）が器の pids に占めるスレッド数とプロセス数（#6905）。pids の cgroup はスレッドを数えるので、主はスレッド数。
+   * `detachedProcesses` と同じ走査・同じ帰属で数える（`apps/runner/src/tasks.ts`）。CLI を畳んだ委譲は 0/0（数え切れている）。
+   * `undefined` は「数えていない」（古い runner・走査しない構成・走査が読めなかった・走査の後に名簿へ入った委譲）で、0 とは読まない。
+   */
+  treeTasks: z
+    .object({ threads: z.number().int().nonnegative(), processes: z.number().int().nonnegative() })
+    .optional(),
+  /**
    * 起こしっぱなしの背景処理のうち、コマンドを控えられたものの字面（伏せ字にする前の生）。本数より少ないことがある（作業者の背景処理・peer・控えが枝刈りされたもの）。
    * `undefined` は「分からない」（古い runner）で、空配列は「控えが無い」。畳んだ背景処理を担当が起こし直せるよう、デーモンが伏せ字にして一言に載せる（#4850）。
    */
   backgroundTaskCommands: z.array(z.string()).optional(),
   /** `undefined` は「分からない」。デーモンは断らず、流して世代は書かない（再起動後の done へ送れなくなるため）。 */
   tokenFingerprint: z.string().optional(),
+  /**
+   * CLI のターンが開いているか、背景処理の完了で CLI が起こすはずのターンを猶予の内で待っているか（#6918）。
+   * runner が自分から入力を閉じる境界（`RunnerOwedWake#blocksInputClose`）と同じ判定。`status` は CLI が自分で起こしたターンの間も
+   * `done` のままなので、デーモンが畳む（`runner.stop`）前にこれを見ないと、そのターンを途中で切るか、完了の知らせを閉じたプロセスに残したまま失う。
+   * CLI のプロセスが終わると外れる（#6919 の案A）。`undefined` は「分からない」（古い runner）で、デーモンは今までどおり畳む（断る側へ倒すと古い runner の委譲へ送れなくなる）。
+   */
+  cliTurnOpen: z.boolean().optional(),
   /**
    * 分類器（auto mode）の拒否が上限（連続3・累計20。`classifier-denial-streak.ts`）を越えている相手（担当本人 `'manager'` か作業者の agent id）。
    * 空配列は「数えたが越えている相手は居ない」、`undefined` は「数えていない」（古い runner）。runner の数えで、CLI の内部の数えとは一致しないことがある。
@@ -117,6 +133,8 @@ export const runnerManagerStateSchema = z.object({
 type PendingPeerApprovals = NonNullable<
   z.infer<typeof runnerManagerStateSchema>['pendingPeerApprovals']
 >;
+
+export type TreeTasks = NonNullable<z.infer<typeof runnerManagerStateSchema>['treeTasks']>;
 
 export interface RunnerManagerListing {
   states: RunnerManagerState[];
@@ -199,6 +217,12 @@ export const runnerResumeCommandSchema = z.object({
   cwd: z.string().min(1),
   request: z.string().min(1),
   message: z.string().optional(),
+  /**
+   * `message` が alteroid だけで組んだ1通なら `true`（SDK へ `isSynthetic` で渡す）。`true` のときだけ載せる。
+   * 版のずれ: `z.object` は未知の欄を捨てるので、古い runner はこの欄を読まず今までどおり利用者の発言として渡す。
+   * 新しい runner に古いデーモンが送れば欄が無いだけで、同じく利用者の発言になる。
+   */
+  messageSynthetic: z.boolean().optional(),
   entries: z.array(z.unknown()).optional(),
   /**
    * 作業者（サブエージェント）の会話の記録。`subpath` は `subagents/` で始まるもの（`agent_metadata` の行も含む）。
@@ -289,6 +313,12 @@ export interface RunnerResumeResult {
 export const runnerMessageCommandSchema = z.object({
   text: z.string().min(1),
   attachments: z.array(runnerAttachmentSchema).optional(),
+  /**
+   * `text` が alteroid だけで組んだ1通なら `true`（SDK へ `isSynthetic` で渡す）。`true` のときだけ載せる。
+   * 版のずれ: `z.object` は未知の欄を捨てるので、古い runner はこの欄を読まず今までどおり利用者の発言として渡す。
+   * 新しい runner に古いデーモンが送れば欄が無いだけで、同じく利用者の発言になる。
+   */
+  synthetic: z.boolean().optional(),
 });
 
 /** 鍵を環境変数で配らず命令として降ろす: 環境変数は起動時に凍り、鍵を直すのに走行中の仕事を失うことになるため。 */
@@ -478,6 +508,33 @@ export const runnerExecutionResourcesSchema = z.object({
         .array(z.object({ command: z.string(), count: z.number().int().positive() }))
         .optional(),
       oldestZombieSeconds: z.number().int().nonnegative().optional(),
+      /**
+       * 委譲ごとの木のスレッド数・プロセス数（#6905）。threads の大きい順、同数は managerId 順で、上限（8件）を超えた分は `othersDelegations` へ畳む。
+       * 数えがゼロの委譲は並べない。`unattributed` と足して、この `tasks` の `threads` / `processes` と一致する。
+       * 走査しない構成・走査が読めなかった回は3つとも欄ごと出さない（`reclaim` と同じ）。`.optional()` は、この欄より前の runner が持たない窓のため。
+       */
+      byDelegation: z
+        .array(
+          z.object({
+            managerId: z.string(),
+            threads: z.number().int().nonnegative(),
+            processes: z.number().int().nonnegative(),
+          }),
+        )
+        .optional(),
+      othersDelegations: z
+        .object({
+          count: z.number().int().positive(),
+          threads: z.number().int().nonnegative(),
+          processes: z.number().int().nonnegative(),
+        })
+        .optional(),
+      unattributed: z
+        .object({
+          threads: z.number().int().nonnegative(),
+          processes: z.number().int().nonnegative(),
+        })
+        .optional(),
       /**
        * `mode` は `'observe'` と `'reclaim'` の両方を受け付ける: 受け取る側を先に広げないと、版がずれた窓でこの欄が丸ごと落ちる。
        * `signalled` / `killed` / `freedThreads` は撃っていない回も0で、欄は省かない: 欄が生えたように見せると、撃たない観測と撃つ観測が別物に見える。
@@ -1556,6 +1613,8 @@ export interface RunnerClient {
     managerId: string,
     text: string,
     attachments?: readonly RunnerAttachment[],
+    /** 真なら alteroid だけで組んだ1通（{@link AgentUserInput.synthetic}）。偽・省略は依頼者の言葉を含む。 */
+    synthetic?: boolean,
   ): Promise<boolean>;
   /** `decision` は `delivered` が true でも欠けうる。欠けた回を allow/deny の既定値へ倒さない（journal は「不明」として扱う）。 */
   answer(managerId: string, answer: RunnerAnswerCommand): Promise<RunnerAnswerOutcome>;
@@ -1793,12 +1852,19 @@ export interface RunnerEntry {
   sessionBackgroundTasks?: Readonly<Record<string, number>>;
   /** 数えた委譲だけが載る（`runnerManagerStateSchema.detachedProcesses`）。キーが無いのは「分からない」（0 ではない）。 */
   sessionDetachedProcesses?: Readonly<Record<string, number>>;
+  /** 数えた委譲だけが載る（`runnerManagerStateSchema.treeTasks`）。キーが無いのは「分からない」（0/0 ではない）。 */
+  sessionTreeTasks?: Readonly<Record<string, TreeTasks>>;
   /** 欄を名乗った委譲だけが載る（`runnerManagerStateSchema.classifierDenials`）。キーが無いのは「分からない」。 */
   sessionClassifierDenials?: Readonly<Record<string, readonly ClassifierDenialOverLimit[]>>;
   /** 確認待ちの peer が居る委譲だけが載る（`runnerManagerStateSchema.pendingPeerApprovals`）。 */
   sessionPeerApprovals?: Readonly<Record<string, PendingPeerApprovals>>;
   /** 鍵の指紋で、値は持たない。キーが無いのは「分からない」。 */
   sessionTokenFingerprints?: Readonly<Record<string, string>>;
+  /**
+   * CLI のターンが開いている（借りの猶予の内を含む）かを、欄を名乗った委譲だけ載せる（`runnerManagerStateSchema.cliTurnOpen`）。
+   * キーが無いのは「分からない」（古い runner）。無音の見張りが、`done` のまま CLI が自分で起こしたターンを見るのに使う（#6919）。
+   */
+  sessionCliTurnOpen?: Readonly<Record<string, boolean>>;
   /** `entries()` のたびに `entry.client.legState` を読み直す。観測の時刻の対は持たない。無いことは `'never-connected'` とは別の事実。 */
   legState?: RunnerLegState;
 }
@@ -1870,7 +1936,7 @@ export interface RunnerRegistry {
 interface PlacementCandidate {
   readonly runnerId: string;
   /** 点数の前の段。小さい段が勝つ（`chooseByResources` の doc）。 */
-  readonly tier: 'healthy' | 'unreachable' | 'pids-saturated';
+  readonly tier: 'healthy' | 'pids-pressure' | 'unreachable' | 'pids-saturated';
   readonly score: number;
   readonly recentFailures: number;
   readonly managers?: number;
@@ -1886,7 +1952,12 @@ export interface PlacementDecision {
 
 /** 配置の判断を日誌の1行の文にする（#5113）。値は数と器の名前だけで、秘密を含まない。 */
 export function describePlacementDecision(decision: PlacementDecision): string {
-  const tierLabel = { healthy: '健全', unreachable: '聞けなかった', 'pids-saturated': 'pids 飽和' };
+  const tierLabel = {
+    healthy: '健全',
+    'pids-pressure': 'pids 逼迫',
+    unreachable: '聞けなかった',
+    'pids-saturated': 'pids 飽和',
+  };
   const parts = decision.candidates.map(
     (c) =>
       `${c.runnerId}（${tierLabel[c.tier]}・点数 ${c.score.toPrecision(3)}` +
@@ -2111,11 +2182,15 @@ interface RegistrySessionState {
   readonly backgroundTasks: number;
   /** 数えた委譲だけに在る（`runnerManagerStateSchema.detachedProcesses`）: 無いのは「分からない」（0 ではない）。 */
   readonly detachedProcesses?: number;
+  /** 数えた委譲だけに在る（`runnerManagerStateSchema.treeTasks`）: 無いのは「分からない」（0/0 ではない）。 */
+  readonly treeTasks?: TreeTasks;
   /** 欄を名乗った委譲だけに在る: 無いのは「分からない」（空配列は「居ない」）。 */
   readonly classifierDenials?: readonly ClassifierDenialOverLimit[];
   /** 待っている peer が無い委譲は無い（欄が無い = 0 本）。 */
   readonly peerApprovals?: PendingPeerApprovals;
   readonly tokenFingerprint?: string;
+  /** 欄を名乗った委譲だけに在る（`runnerManagerStateSchema.cliTurnOpen`）: 無いのは「分からない」（false ではない）。 */
+  readonly cliTurnOpen?: boolean;
 }
 
 /** 公開の形（`RunnerEntry` の観測の欄）へ書き出す。欄ごとに「名乗った委譲だけ」を載せる。 */
@@ -2127,9 +2202,11 @@ function sessionObservationFieldsOf(
   | 'sessionsObservedAt'
   | 'sessionBackgroundTasks'
   | 'sessionDetachedProcesses'
+  | 'sessionTreeTasks'
   | 'sessionClassifierDenials'
   | 'sessionPeerApprovals'
   | 'sessionTokenFingerprints'
+  | 'sessionCliTurnOpen'
 > {
   if (observation === undefined) return {};
   const states = [...observation.sessions];
@@ -2145,9 +2222,11 @@ function sessionObservationFieldsOf(
     sessionsObservedAt: observation.observedAt,
     sessionBackgroundTasks: pick((state) => state.backgroundTasks),
     sessionDetachedProcesses: pick((state) => state.detachedProcesses),
+    sessionTreeTasks: pick((state) => state.treeTasks),
     sessionClassifierDenials: pick((state) => state.classifierDenials),
     sessionPeerApprovals: pick((state) => state.peerApprovals),
     sessionTokenFingerprints: pick((state) => state.tokenFingerprint),
+    sessionCliTurnOpen: pick((state) => state.cliTurnOpen),
   };
 }
 
@@ -2530,7 +2609,14 @@ class Registry implements RunnerRegistry {
         const resources = report?.resources;
         scored.push({
           runnerId: client.runnerId,
-          tier: tier === 2 ? 'pids-saturated' : tier === 1 ? 'unreachable' : 'healthy',
+          tier:
+            tier === 3
+              ? 'pids-saturated'
+              : tier === 2
+                ? 'unreachable'
+                : tier === 1
+                  ? 'pids-pressure'
+                  : 'healthy',
           score,
           recentFailures: failures,
           ...(resources?.managers === undefined ? {} : { managers: resources.managers }),
@@ -2791,6 +2877,7 @@ class Registry implements RunnerRegistry {
               ...(state.detachedProcesses === undefined
                 ? {}
                 : { detachedProcesses: state.detachedProcesses }),
+              ...(state.treeTasks === undefined ? {} : { treeTasks: state.treeTasks }),
               ...(state.classifierDenials === undefined
                 ? {}
                 : { classifierDenials: state.classifierDenials }),
@@ -2800,6 +2887,7 @@ class Registry implements RunnerRegistry {
               ...(state.tokenFingerprint === undefined
                 ? {}
                 : { tokenFingerprint: state.tokenFingerprint }),
+              ...(state.cliTurnOpen === undefined ? {} : { cliTurnOpen: state.cliTurnOpen }),
             },
           ]),
         ),
@@ -3086,7 +3174,10 @@ function withDeadline<T>(
  *
  * **0点でも返る。** 資源を見るのは「どこに置くか」を決めるためで、「置けるか」を決めるためではない（north_star 禁止2）。
  *
- * 点数の前に「段」で分ける: 0 = 健全、1 = 聞けなかった（`unreachable`）、2 = pids 飽和。小さい段が前で、全台が同じ段なら点数で選ぶ（断らない）。
+ * 点数の前に「段」で分ける: 0 = 健全、1 = pids 逼迫（`isPidsUnderPressure`。飽和・聞けなかった器は含まない）、2 = 聞けなかった（`unreachable`）、3 = pids 飽和。
+ * 小さい段が前で、全台が同じ段なら点数で選ぶ（断らない）。pids を報告しない器は逼迫にしない（材料が無いことを逼迫と読まない）。
+ * 逼迫を「聞けなかった」より前に置く: 値が読めていて余りが少ない器のほうが、期限切れで状態の分からない器より置いてよい。
+ * 逼迫を段にした理由: 点数の掛け算だけでは、メモリと CPU と委譲の本数次第で 80% 超えの器が勝ち、置いた直後に上限に当たって担当の CLI が落ちるため。
  * 「聞けなかった」を平均で埋めない: 期限切れの器は定義上いま最も混んでいる器で、平均で埋めると見えている器の写しになり、
  * 報告者が1台だけの艦隊では `scoresTie` で同点になって登録順の先（聞けなかった器）が勝つ。段は順序であって重みではなく、記憶を持たない（sticky にしない）。
  */
@@ -3139,7 +3230,9 @@ function chooseByResources(
   let bestTier = Infinity;
   for (const report of reports) {
     const unreachable = report.unreachable ?? false;
-    const tier = report.pidsSaturated === true ? 2 : unreachable ? 1 : 0;
+    const pressured =
+      report.resources?.pids !== undefined && isPidsUnderPressure(report.resources.pids);
+    const tier = report.pidsSaturated === true ? 3 : unreachable ? 2 : pressured ? 1 : 0;
     const room = report.resources?.memory ? memoryRoomOf(report.resources.memory) : meanRoom;
     const pidsRoom = report.resources?.pids ? pidsRoomOf(report.resources.pids) : meanPidsRoom;
     const roomTimesPids =

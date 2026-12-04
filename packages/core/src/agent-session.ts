@@ -25,6 +25,14 @@ import type { UsageTotals } from './usage.js';
 export interface AgentUserInput {
   readonly text: string;
   readonly images?: readonly AgentInputImage[];
+  /**
+   * alteroid だけで組んだ1通なら真。その層の依頼者（クローンなら人間、担当ならクローン）が書いた言葉を含む1通は真にしない。
+   * 依頼者の言葉と alteroid の注記が混ざる1通も真にしない（割るとターンの数が変わるため）。
+   * Claude は auto mode の分類器が「利用者の発言」と数えないように `isSynthetic` へ写す。Codex の駆動役は対応する口が無いので読まない。
+   */
+  readonly synthetic?: boolean;
+  /** provider が「この入力が会話に載った」と知らせる（`input_taken`）ときの照合の鍵。付けない入力は照合しない。 */
+  readonly id?: string;
 }
 
 export interface AgentInputImage {
@@ -41,6 +49,8 @@ export interface AgentPermissionRequest {
   readonly reason?: string;
   /** 作業者（Task）の中の確認なら、その agent id。担当本人の確認・取れない provider では無い。 */
   readonly agentId?: string;
+  /** 確認の対象の tool_use の id。取れない provider では無い（`requestId` とは別物になりうる） */
+  readonly toolUseId?: string;
   readonly signal: AbortSignal;
 }
 

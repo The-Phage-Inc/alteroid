@@ -551,6 +551,11 @@ export interface ManagerSummary {
    */
   detachedProcesses?: number;
   /**
+   * この委譲の木（tini・CLI・子孫・切り離したもの・ゾンビ）が、器の pids に占めるスレッド数とプロセス数（#6905）。pids の cgroup が数えるのはスレッドなので、主はスレッド数。
+   * CLI を畳んだ委譲は 0/0（数え切れている）。`undefined` は「分からない」（未聴取・古い runner・走査しない構成）で、0 ではない。名簿の観測を読むだけなので少し古いことがある。
+   */
+  treeTasks?: { threads: number; processes: number };
+  /**
    * 分類器（auto mode）の拒否が上限を越えている相手（担当本人・作業者）。名簿の観測を読むだけなので少し古いことがある。
    * `undefined` は「分からない」（未聴取・古い runner）。空配列は「越えている相手は居ない」。
    */
@@ -2018,6 +2023,9 @@ class Pool implements ManagerPool {
       now: () => this.#now(),
       stopped: () => this.#stopped,
       heldElsewhere: (record) => this.#heldElsewhereOfSilence(record),
+      cliTurnOpen: (record) =>
+        this.#observedSessionField('sessionCliTurnOpen', record.job.runnerId, record.job.id) ===
+        true,
       emitReport: (managerId, text) => {
         this.#emit(managerId, 'report', text);
       },
@@ -2512,6 +2520,8 @@ class Pool implements ManagerPool {
     delivery: SendDelivery,
   ): Promise<ManagerSendResult> {
     const { mode } = delivery;
+    // 鍵の回転の起こし直しは alteroid だけで組んだ1通。`caller`（クローンの言葉）と `held-delivery`（預かったクローンの言葉の届け直し）は依頼者の言葉なので、先頭に alteroid の注記が付いても synthetic にしない
+    const synthetic = mode === 'usage-rotation';
     const target = await this.#resolveSendTarget(managerId);
     if ('outcome' in target) return target;
     const { record, runner } = target;
@@ -2597,6 +2607,7 @@ class Pool implements ManagerPool {
         managerId,
         outgoing,
         sendAttachments,
+        synthetic,
       );
       if (missing) attached = false;
     }
@@ -2610,6 +2621,7 @@ class Pool implements ManagerPool {
         outgoing,
         sendAttachments,
         fingerprintMatched,
+        synthetic,
       );
       if ('outcome' in reentry) return reentry;
       reentered = reentry.reentered;
@@ -2905,12 +2917,14 @@ class Pool implements ManagerPool {
     managerId: string,
     outgoing: string,
     sendAttachments: RunnerAttachment[],
+    synthetic: boolean,
   ): Promise<boolean> {
     const missing = await this.#sendDetectingMissingSession(
       runner,
       managerId,
       outgoing,
       sendAttachments,
+      synthetic,
     );
     if (missing) {
       record.attached = false;
@@ -2930,6 +2944,7 @@ class Pool implements ManagerPool {
     outgoing: string,
     sendAttachments: RunnerAttachment[],
     fingerprintMatched: boolean,
+    synthetic: boolean,
   ): Promise<ManagerSendResult | { reentered: boolean }> {
     let reentered = false;
     // `sessionMissingSince` が立っている回は「持っていない」と確かめてあるので、失敗は `'unknown'` ではない。
@@ -2961,6 +2976,8 @@ class Pool implements ManagerPool {
           )}\n\n${outgoing}`
         : outgoing,
       sendAttachments,
+      undefined,
+      synthetic,
     );
     if (resumed !== 'resumed') {
       /*
@@ -3107,10 +3124,18 @@ class Pool implements ManagerPool {
     managerId: string,
     message: string,
     attachments: RunnerAttachment[] = [],
+    synthetic = false,
   ): Promise<boolean> {
     try {
-      const delivered =
-        attachments.length === 0
+      // 偽のときは第4引数を渡さない: 依頼者の言葉を運ぶ送りの呼び出しの形を、今までと同じにしておくため
+      const delivered = synthetic
+        ? await runner.send(
+            managerId,
+            message,
+            attachments.length === 0 ? undefined : attachments,
+            true,
+          )
+        : attachments.length === 0
           ? await runner.send(managerId, message)
           : await runner.send(managerId, message, attachments);
       return !delivered;
@@ -3192,9 +3217,11 @@ class Pool implements ManagerPool {
     K extends
       | 'sessionBackgroundTasks'
       | 'sessionDetachedProcesses'
+      | 'sessionTreeTasks'
       | 'sessionClassifierDenials'
       | 'sessionPeerApprovals'
-      | 'sessionTokenFingerprints',
+      | 'sessionTokenFingerprints'
+      | 'sessionCliTurnOpen',
   >(
     field: K,
     runnerId: string | undefined,
@@ -3320,6 +3347,12 @@ class Pool implements ManagerPool {
       record.job.id,
     );
     if (detached !== undefined) result = { ...result, detachedProcesses: detached };
+    const treeTasks = this.#observedSessionField(
+      'sessionTreeTasks',
+      record.job.runnerId,
+      record.job.id,
+    );
+    if (treeTasks !== undefined) result = { ...result, treeTasks: { ...treeTasks } };
     const denials = this.#observedSessionField(
       'sessionClassifierDenials',
       record.job.runnerId,
@@ -4306,7 +4339,8 @@ class Pool implements ManagerPool {
       let ok: ResumeOutcome | undefined;
       // 受理された回は `running` を persist した後に閉じる: 処理し直した結果を後から上書きしないため。受理されなかった回と投げた回は `moved` を立てずに閉じる。
       try {
-        ok = await this.#resumeCore.resumeOnce(record, runner, nudge);
+        // 再起動の知らせ（`nudge`）は alteroid だけで組んだ1通なので synthetic
+        ok = await this.#resumeCore.resumeOnce(record, runner, nudge, undefined, undefined, true);
         if (ok === 'resumed') {
           // `#resumeOnce` から戻った直後、他の await を挟む前に読む: `#resuming` の関門は既に外れており、await の隙間に別の契機が新しい resume を仕掛けて `record.cwdSwapNotice` を上書きしうる。
           const swapNotice = cwdSwapNoticeClause(record);
@@ -4358,7 +4392,7 @@ class Pool implements ManagerPool {
     await this.#persist(record);
     // `runner.send()` の失敗は無視する: 本体の resume は成功しており、この一言が届かなくても致命ではない。
     if (swapNotice !== undefined) {
-      await runner.send(jobId, swapNotice).catch(() => undefined);
+      await runner.send(jobId, swapNotice, undefined, true).catch(() => undefined);
     }
     await this.#journalExchange(
       'outbound',

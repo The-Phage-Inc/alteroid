@@ -707,6 +707,11 @@ function managerMcpOptions(
   };
 }
 
+// `managerMcpOptions` の extraArgs と合わせて載せる: 後ろの spread が `extraArgs` を丸ごと上書きして、どちらかの旗を消さないため
+function withReplayUserMessages(mcp: Pick<Options, 'mcpServers' | 'extraArgs'>): Options {
+  return { ...mcp, extraArgs: { ...mcp.extraArgs, 'replay-user-messages': null } };
+}
+
 // 段落（`REPORT_LANGUAGE_PROMPT_PARAGRAPH`）を主にし、こちらは添え: 作業者にどこまで効くかは CLI の作り次第で確かめられないため（#4977）
 const SDK_LANGUAGE_OF: Readonly<Record<ReportLanguageMode, string | undefined>> = {
   ja: 'japanese',
@@ -770,7 +775,7 @@ export function buildManagerSessionOptions(request: ManagerSessionOptionsRequest
     cwd,
     // 記憶ストアの MCP 登録は `.mcp.json` とは別に `mcpServers` で渡す: Railway では `.mcp.json` の置き場が再デプロイで消え、設定だけだとこの層の連携が0本になるため
     settingSources: ['user', 'project', 'local'],
-    ...managerMcpOptions(mcpServers, mcpConfigPath),
+    ...withReplayUserMessages(managerMcpOptions(mcpServers, mcpConfigPath)),
     ...clonePluginOptions(plugins),
     // `skills: 'all'` を明示し、名前を列挙しない: 省くと CLI の既定に委ねて器によって引けるものが変わり、列挙するとスキルが増えたときに追いつかないため
     // 上の `agents`（作業者）側には `skills` を書かない: `AgentDefinition.skills` は `'all'` を受けず、名前の配列は明示リストで絞ることになり、preload で作業者の文脈へ先に載って畳んだ意味も消えるため
@@ -862,6 +867,15 @@ export function foldClaudeMessage(message: SDKMessage): AgentEvent[] {
 
     // `tool_result` を含むときだけにする: 人間の発言のエコーや replay（`SDKUserMessageReplay`）を「考え始めた」と読み違えないため
     case 'user': {
+      // `--replay-user-messages` の echo（担当だけが付ける）。会話へ載った時点で出るので、tool_result の判定より先に見る
+      const uuid = (message as { uuid?: unknown }).uuid;
+      if (
+        (message as { isReplay?: unknown }).isReplay === true &&
+        typeof uuid === 'string' &&
+        uuid !== ''
+      ) {
+        return [{ type: 'input_taken', id: uuid }];
+      }
       const results = contentBlocksRaw((message as { message?: unknown }).message).filter(
         (block) => (block as { type?: unknown }).type === 'tool_result',
       );
@@ -870,7 +884,18 @@ export function foldClaudeMessage(message: SDKMessage): AgentEvent[] {
       const toolUseIds = results
         .map((block) => (block as { tool_use_id?: unknown }).tool_use_id)
         .filter((id): id is string => typeof id === 'string' && id !== '');
-      return [{ type: 'tool_result', ...(toolUseIds.length === 0 ? {} : { toolUseIds }) }];
+      const providerCancelledToolUseIds = results
+        .filter(isProviderCancelledResult)
+        .map((block) => (block as { tool_use_id?: unknown }).tool_use_id)
+        .filter((id): id is string => typeof id === 'string' && id !== '');
+      return [
+        {
+          type: 'tool_result',
+          ...(toolUseIds.length === 0 ? {} : { toolUseIds }),
+          ...(providerCancelledToolUseIds.length === 0 ? {} : { providerCancelledToolUseIds }),
+          parentToolUseId: parentToolUseIdOf(message),
+        },
+      ];
     }
 
     case 'result': {
@@ -893,6 +918,7 @@ export function foldClaudeMessage(message: SDKMessage): AgentEvent[] {
       // 成否で絞らない（#5086）: 時間は失敗したターンでも測った値で、遅さの調べに要る。数値でない欄は省く
       const durationMs = (message as { duration_ms?: unknown }).duration_ms;
       const durationApiMs = (message as { duration_api_ms?: unknown }).duration_api_ms;
+      const terminalReason = (message as { terminal_reason?: unknown }).terminal_reason;
       const timing = {
         ...(typeof durationMs === 'number' && Number.isFinite(durationMs) ? { durationMs } : {}),
         ...(typeof durationApiMs === 'number' && Number.isFinite(durationApiMs)
@@ -918,6 +944,9 @@ export function foldClaudeMessage(message: SDKMessage): AgentEvent[] {
                 },
               }),
           ...(Object.keys(timing).length === 0 ? {} : { timing }),
+          ...(typeof terminalReason === 'string' && terminalReason !== ''
+            ? { terminalReason }
+            : {}),
           ...(typeof id === 'string' && id.length > 0 ? { id } : {}),
           denials: permissionDenialsOf(message).map(toAgentPermissionDenial),
         },
@@ -1225,6 +1254,39 @@ function textDeltaOf(event: unknown): string | null {
   if (candidate.type !== 'content_block_delta') return null;
   if (candidate.delta?.type !== 'text_delta') return null;
   return typeof candidate.delta.text === 'string' ? candidate.delta.text : null;
+}
+
+/**
+ * Claude Code が道具の呼び出しを、許可の判断ではない理由で取り消したときに結果へ入れる文（2.1.318 の逐語）。
+ * 許可の拒否（`canUseTool` の deny・分類器・規則）ではこの文は出ない。2.1.318 でこの文になる経路は2つある:
+ * - ターンの中断信号（turn の AbortController）での取り消し。中断の理由が `permission-stop`・`interrupt` 以外なら同じ文になる。
+ * - 中断ではない取り消し: ホストが入力を閉じた後の呼び出しは、PreToolUse のフック（SDK のコールバック）をホストへ問い合わせられず
+ *   （"Tool permission stream closed before response received"）、本体はフックの `stop` として呼び出しを取り消す。
+ *   止める理由が無いのでこの文で埋まり、ターンは止まらないまま、以後の呼び出しが1件ずつ同じ文で返る（`b6e` に中断していない信号が渡る）。
+ * SDK の型には載っていない文字列なので、版が上がって文言が変わったら一致しなくなる（そのときは記録と言い直しが出なくなるだけで、何も壊れない）。
+ * 後ろに付け足しが続くことがあるので、照らすのは頭だけ（`isProviderCancelledResult`）。
+ */
+export const CLAUDE_CANCELLED_TOOL_RESULT_TEXT =
+  "The user doesn't want to take this action right now. STOP what you are doing and wait for the user to tell you how to proceed.";
+
+function isProviderCancelledResult(block: unknown): boolean {
+  if ((block as { is_error?: unknown }).is_error !== true) return false;
+  const content = (block as { content?: unknown }).content;
+  const text =
+    typeof content === 'string'
+      ? content
+      : Array.isArray(content)
+        ? content
+            .map((part) =>
+              typeof (part as { text?: unknown }).text === 'string'
+                ? (part as { text: string }).text
+                : '',
+            )
+            .join('')
+        : '';
+  // 完全一致にしない: 本体は記憶の機能が開いていると、この文の後ろに「Note: The user's next message may contain a correction…」を
+  // 足して返す（2.1.318 の結果を作る所は `content` をその付け足しの関数に通す）。本体自身もこの文を前方一致で見分けている
+  return text.trimStart().startsWith(CLAUDE_CANCELLED_TOOL_RESULT_TEXT);
 }
 
 function contentBlocksRaw(message: unknown): unknown[] {
