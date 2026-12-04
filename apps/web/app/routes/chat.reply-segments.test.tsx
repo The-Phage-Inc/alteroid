@@ -207,57 +207,66 @@ describe('添付を受けた直後に別の道具が走っても、添付は日�
   };
 
   it('ターンが終わったあと、末尾に「…」と添付の行が残らない', async () => {
-    let finished = false;
-    const now = new Date().toISOString();
+    const finished = gate();
+    const invalidate = gate();
+    let replied = false;
+    const at = '2026-12-04T04:57:26.000Z';
     stubFetch((url, init) => {
       if (url.endsWith('/chat')) {
         return sse(
           [
             { event: 'open', data: { conversationId: ID } },
+            // 並列に呼んだ2つの道具の合図が先に届き、添付はそのあと、本文より前に届く
             tool('reply_attach'),
             tool('journal_write'),
             { event: 'attachments', data: { type: 'attachments', attachments: [csv] } },
+            // 失敗した道具を呼び直す（本文より先に返信の行が閉じる）
             tool('journal_write'),
             text('途中です'),
             tool('Read'),
             text('最終です'),
-            // done を送る直前に日誌へ載った状態にする（デーモンはターンの終わりに日誌へ書いてから done を出す）
-            {
-              event: 'done',
-              data: { type: 'done' },
-              after: {
-                then: (resolve: () => void) => {
-                  finished = true;
-                  resolve();
-                },
-              },
-            },
+            { event: 'done', data: { type: 'done' }, after: finished.promise },
           ],
           { signal: init?.signal, delayMs: 0 },
         );
       }
-      if (url.includes('/approvals')) return json({ approvals: [] });
+      if (url.endsWith('/journal/stream')) {
+        return sse(
+          [
+            { event: 'open', data: { ok: true } },
+            {
+              event: 'exchange',
+              data: {
+                type: 'exchange',
+                id: 'evt-reply',
+                at,
+                with: 'human',
+                role: 'outbound',
+                text: REPLY,
+                attachments: [csv],
+                conversationId: ID,
+              },
+              after: invalidate.promise,
+            },
+          ],
+          { keepOpen: true, signal: init?.signal, delayMs: 0 },
+        );
+      }
       if (url.includes(`/conversations/${ID}`)) {
         return json({
           conversationId: ID,
-          messages: finished
+          messages: replied
             ? [
-                { id: 'm1', at: now, role: 'inbound', text: '出して' },
-                { id: 'm2', at: now, role: 'outbound', text: REPLY, attachments: [csv] },
+                { id: 'm1', at: '2026-12-04T04:50:00.000Z', role: 'inbound', text: '出して' },
+                { id: 'm2', at, role: 'outbound', text: REPLY, attachments: [csv] },
               ]
             : [],
           scanned: 0,
           reachedStart: true,
         });
       }
+      if (url.includes('/approvals')) return json({ approvals: [] });
       if (url.includes('/conversations')) return json({ conversations: [], scanned: 0 });
-      if (url.endsWith('/journal/stream')) {
-        return sse([{ event: 'open', data: { ok: true } }], {
-          keepOpen: true,
-          signal: init?.signal,
-          delayMs: 0,
-        });
-      }
       return undefined;
     });
     renderApp(`/chat/${ID}`);
@@ -265,13 +274,24 @@ describe('添付を受けた直後に別の道具が走っても、添付は日�
       target: { value: '出して' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'メッセージを送信' }));
+    await screen.findByText('最終です');
+
+    replied = true;
+    finished.open();
+    invalidate.open();
+
+    // 添付の一覧も listitem を持つので、やりとりの直下の行だけを数える
+    const rows = () =>
+      [...screen.getByRole('list', { name: 'やりとり' }).querySelectorAll(':scope > li')].map(
+        (li) => li.textContent ?? '',
+      );
     await waitFor(() => {
-      const items = order();
-      expect(items.at(-1)).toContain('最終です');
-      expect(items.at(-1)).toContain('profile.csv');
+      const shown = rows();
+      expect(shown.filter((row) => row.includes('profile.csv'))).toHaveLength(1);
+      expect(shown.at(-1)).toContain('最終です');
+      expect(shown.at(-1)).toContain('profile.csv');
     });
-    expect(order().filter((item) => item.includes('profile.csv'))).toHaveLength(1);
-    expect(order().filter((item) => item.startsWith('…'))).toEqual([]);
+    expect(rows().filter((row) => row.startsWith('…'))).toEqual([]);
   });
 });
 
