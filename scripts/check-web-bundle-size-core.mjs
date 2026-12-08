@@ -8,7 +8,8 @@ export const SINGLE_CHUNK_MAX_BYTES = 262_144;
 // （最大のチャンクだけで +8.3 KB）、v8 で既定になった splitRouteModules の分は 559 B だけ（切っても手当てにならない）。
 // 上げ幅は、上げる前に main が持っていた余白（約 20 KB）を保つ幅にした。
 // 2026-11-16、アクセストークンの発行画面（オーナーの依頼）で +約13 KB。画面は削らず +8 KiB（1_327_104 → 1_335_296）。
-export const TOTAL_MAX_BYTES = 1_335_296;
+// 2026-12-08、発言の添付の画像・動画を1つの窓で送る（依頼者の決定）で +約3 KB。機能は削らず +4 KiB（1_335_296 → 1_339_392）。
+export const TOTAL_MAX_BYTES = 1_339_392;
 
 export function judgeBundleSize(files) {
   const sorted = [...files].sort((a, b) => b.bytes - a.bytes);
