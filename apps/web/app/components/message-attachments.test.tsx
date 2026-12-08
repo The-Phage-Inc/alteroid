@@ -145,13 +145,14 @@ describe('画像の添付のプレビュー', () => {
 });
 
 describe('画像と動画を窓で開いて送る', () => {
-  const media = (id: string, name: string, mediaType: string): MessageAttachment => ({
+  const media = (id: string, name: string, mediaType: string, size = 3): MessageAttachment => ({
     id,
     name,
     mediaType,
-    size: 3,
+    size,
     sha256: id,
   });
+  const BIG = 5 * 1024 * 1024 + 1;
   const FIRST = media('img-1', 'first.png', 'image/png');
   const SECOND = media('img-2', 'second.jpg', 'image/jpeg');
   const CLIP = media('vid-1', 'clip.webm', 'video/webm');
@@ -235,10 +236,9 @@ describe('画像と動画を窓で開いて送る', () => {
     expect(fetchesOf('img-1')).toHaveLength(1);
   });
 
-  it('動画は開くまで取らず、開いたらその場で再生できる形で出し、ダウンロードの口も残す', async () => {
+  it('動画は窓でその場で再生できる形で出し、ダウンロードの口も残す', async () => {
     renderAll([CLIP]);
     const tile = await screen.findByRole('button', { name: 'clip.webm を再生' });
-    expect(fetchesOf('vid-1')).toHaveLength(0);
 
     fireEvent.click(tile);
     const dialog = await screen.findByRole('dialog');
@@ -287,14 +287,113 @@ describe('画像と動画を窓で開いて送る', () => {
     await vi.waitFor(() => expect(document.activeElement).toBe(tile));
   });
 
-  it('動画から離れたら、その動画の URL を解放する', async () => {
-    renderAll([CLIP, FIRST]);
-    fireEvent.click(await screen.findByRole('button', { name: 'clip.webm を再生' }));
+  it('窓で取った動画（サムネを持たない大きな動画）から離れたら、その URL を解放する', async () => {
+    renderAll([media('vid-big', 'big.webm', 'video/webm', BIG), FIRST]);
+    fireEvent.click(await screen.findByRole('button', { name: 'big.webm を再生' }));
     const dialog = await screen.findByRole('dialog');
-    const src = (await within(dialog).findByLabelText('clip.webm')).getAttribute('src');
+    const src = (await within(dialog).findByLabelText('big.webm')).getAttribute('src');
 
     fireEvent.click(within(dialog).getByRole('button', { name: '次の添付' }));
     expect(revokeObjectURL).toHaveBeenCalledWith(src);
+  });
+
+  describe('一覧の動画のサムネ', () => {
+    let reveal: () => void;
+    beforeEach(() => {
+      const observed: ((entries: { isIntersecting: boolean }[]) => void)[] = [];
+      class FakeObserver {
+        constructor(private readonly callback: (entries: { isIntersecting: boolean }[]) => void) {}
+        observe() {
+          observed.push(this.callback);
+        }
+        disconnect() {}
+        unobserve() {}
+      }
+      vi.stubGlobal('IntersectionObserver', FakeObserver);
+      reveal = () =>
+        act(() => observed.forEach((callback) => callback([{ isIntersecting: true }])));
+    });
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    const thumbnailOf = (name: string) =>
+      screen.getByRole('button', { name: `${name} を再生` }).querySelector('video');
+
+    it('画面に入るまで取らず、入ったら取って最初のフレームを出す（再生はしない）', async () => {
+      renderAll([CLIP]);
+      await screen.findByRole('button', { name: 'clip.webm を再生' });
+      expect(fetchesOf('vid-1')).toHaveLength(0);
+      expect(thumbnailOf('clip.webm')).toBeNull();
+
+      reveal();
+      await vi.waitFor(() => expect(thumbnailOf('clip.webm')).not.toBeNull());
+      const video = thumbnailOf('clip.webm') as HTMLVideoElement;
+      expect(video.getAttribute('src')).toMatch(/^blob:/);
+      expect(video.getAttribute('preload')).toBe('metadata');
+      expect(video.muted).toBe(true);
+      expect(video.hasAttribute('autoplay')).toBe(false);
+      expect(video.hasAttribute('controls')).toBe(false);
+      expect(fetchesOf('vid-1')).toHaveLength(1);
+    });
+
+    it('5 MiB を超える動画は、画面に入っても取らずにタイルのまま', async () => {
+      renderAll([media('vid-big', 'big.webm', 'video/webm', BIG)]);
+      await screen.findByRole('button', { name: 'big.webm を再生' });
+
+      reveal();
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(fetchesOf('vid-big')).toHaveLength(0);
+      expect(thumbnailOf('big.webm')).toBeNull();
+      expect(screen.getByText('big.webm')).toBeTruthy();
+    });
+
+    it('ちょうど 5 MiB の動画はサムネにする', async () => {
+      renderAll([media('vid-5', 'five.webm', 'video/webm', BIG - 1)]);
+      await screen.findByRole('button', { name: 'five.webm を再生' });
+
+      reveal();
+      await vi.waitFor(() => expect(thumbnailOf('five.webm')).not.toBeNull());
+    });
+
+    it('取れなかったら、名前と大きさのタイルに戻す', async () => {
+      stubFetch(() => new Response('{}', { status: 404 }));
+      renderAll([CLIP]);
+      await screen.findByRole('button', { name: 'clip.webm を再生' });
+
+      reveal();
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(thumbnailOf('clip.webm')).toBeNull();
+      expect(screen.getByText('clip.webm')).toBeTruthy();
+    });
+
+    it('最初のフレームを出せなかったら、名前と大きさのタイルに戻す', async () => {
+      renderAll([CLIP]);
+      reveal();
+      await vi.waitFor(() => expect(thumbnailOf('clip.webm')).not.toBeNull());
+
+      fireEvent.error(thumbnailOf('clip.webm') as HTMLVideoElement);
+      expect(thumbnailOf('clip.webm')).toBeNull();
+      expect(screen.getByText('clip.webm')).toBeTruthy();
+    });
+
+    it('窓で開いたら、一覧で取った中身を使い回して取り直さない', async () => {
+      renderAll([CLIP]);
+      reveal();
+      await vi.waitFor(() => expect(thumbnailOf('clip.webm')).not.toBeNull());
+      const src = thumbnailOf('clip.webm')?.getAttribute('src');
+
+      fireEvent.click(screen.getByRole('button', { name: 'clip.webm を再生' }));
+      const dialog = await screen.findByRole('dialog');
+      const video = await within(dialog).findByLabelText('clip.webm');
+
+      expect(video.getAttribute('src')).toBe(src);
+      expect(fetchesOf('vid-1')).toHaveLength(1);
+    });
   });
 
   it('ブラウザがその場で再生できない動画（mov）は、今までどおりダウンロードにする', async () => {
