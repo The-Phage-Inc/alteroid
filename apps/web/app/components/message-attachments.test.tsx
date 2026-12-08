@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // 実ブラウザの保存開始前に URL が失効しないことは保証しない: jsdom はダウンロードを持たず、固定できるのは revoke の順序までのため
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { MessageAttachment } from '@alteroid/logic';
@@ -141,6 +141,152 @@ describe('画像の添付のプレビュー', () => {
 
     expect(createObjectURL).not.toHaveBeenCalled();
     expect(revokeObjectURL).not.toHaveBeenCalled();
+  });
+});
+
+describe('画像と動画を窓で開いて送る', () => {
+  const media = (id: string, name: string, mediaType: string): MessageAttachment => ({
+    id,
+    name,
+    mediaType,
+    size: 3,
+    sha256: id,
+  });
+  const FIRST = media('img-1', 'first.png', 'image/png');
+  const SECOND = media('img-2', 'second.jpg', 'image/jpeg');
+  const CLIP = media('vid-1', 'clip.webm', 'video/webm');
+  const PDF = media('doc-1', 'notes.pdf', 'application/pdf');
+
+  let fetched: string[];
+  beforeEach(() => {
+    let made = 0;
+    createObjectURL.mockImplementation(() => `blob:url-${++made}`);
+    fetched = stubFetch(() => new Response(new Uint8Array([1, 2, 3]))).calls;
+  });
+
+  function renderAll(attachments: MessageAttachment[]) {
+    return render(
+      <Providers>
+        <MessageAttachments attachments={attachments} />
+      </Providers>,
+    );
+  }
+
+  const fetchesOf = (id: string) => fetched.filter((url) => url.endsWith(`/attachments/${id}`));
+  const shown = (dialog: HTMLElement) =>
+    within(dialog).queryByRole('img')?.getAttribute('alt') ??
+    within(dialog).getByLabelText(/\.webm$/).getAttribute('aria-label');
+
+  async function open(name: string) {
+    fireEvent.click(await screen.findByRole('button', { name }));
+    return screen.findByRole('dialog');
+  }
+
+  it('複数枚なら、何枚目かを出し、前後のボタンで送る（端では反対の端へ回る）', async () => {
+    renderAll([FIRST, SECOND]);
+    await screen.findByAltText('second.jpg');
+    const dialog = await open('first.png');
+
+    expect(shown(dialog)).toBe('first.png');
+    expect(within(dialog).getByText('1 / 2')).toBeTruthy();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '次の添付' }));
+    expect(shown(dialog)).toBe('second.jpg');
+    expect(within(dialog).getByText('2 / 2')).toBeTruthy();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '次の添付' }));
+    expect(shown(dialog)).toBe('first.png');
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '前の添付' }));
+    expect(shown(dialog)).toBe('second.jpg');
+  });
+
+  it('← → のキーでも送る', async () => {
+    renderAll([FIRST, SECOND]);
+    await screen.findByAltText('second.jpg');
+    const dialog = await open('second.jpg');
+    expect(shown(dialog)).toBe('second.jpg');
+
+    fireEvent.keyDown(dialog, { key: 'ArrowLeft' });
+    expect(shown(dialog)).toBe('first.png');
+    fireEvent.keyDown(dialog, { key: 'ArrowRight' });
+    expect(shown(dialog)).toBe('second.jpg');
+  });
+
+  it('1枚だけなら、送るボタンも何枚目かも出さない', async () => {
+    renderAll([FIRST]);
+    const dialog = await open('first.png');
+
+    expect(shown(dialog)).toBe('first.png');
+    expect(within(dialog).queryByRole('button', { name: '次の添付' })).toBeNull();
+    expect(within(dialog).queryByRole('button', { name: '前の添付' })).toBeNull();
+    expect(within(dialog).queryByText(/\d+ \/ \d+/)).toBeNull();
+  });
+
+  it('窓で開いても画像を取り直さない（縮小表示が取った中身を使う）', async () => {
+    renderAll([FIRST]);
+    const dialog = await open('first.png');
+
+    expect(within(dialog).getByRole('img').getAttribute('src')).toBe(
+      screen.getAllByAltText('first.png')[0]?.getAttribute('src'),
+    );
+    expect(fetchesOf('img-1')).toHaveLength(1);
+  });
+
+  it('動画は開くまで取らず、開いたらその場で再生できる形で出し、ダウンロードの口も残す', async () => {
+    renderAll([CLIP]);
+    const tile = await screen.findByRole('button', { name: 'clip.webm を再生' });
+    expect(fetchesOf('vid-1')).toHaveLength(0);
+
+    fireEvent.click(tile);
+    const dialog = await screen.findByRole('dialog');
+    const video = await within(dialog).findByLabelText('clip.webm');
+
+    expect(video.tagName).toBe('VIDEO');
+    expect(video.hasAttribute('controls')).toBe(true);
+    expect(video.getAttribute('src')).toMatch(/^blob:/);
+    const download = within(dialog).getByRole('link', { name: /ダウンロード/ });
+    expect(download.getAttribute('download')).toBe('clip.webm');
+    expect(download.getAttribute('href')).toBe(video.getAttribute('src'));
+    expect(fetchesOf('vid-1')).toHaveLength(1);
+  });
+
+  it('画像と動画が混ざっていれば、同じ窓で続けて送れる（ファイルは送る先に入れない）', async () => {
+    renderAll([FIRST, PDF, CLIP]);
+    const dialog = await open('first.png');
+    expect(within(dialog).getByText('1 / 2')).toBeTruthy();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '次の添付' }));
+    expect((await within(dialog).findByLabelText('clip.webm')).tagName).toBe('VIDEO');
+    expect(within(dialog).getByText('2 / 2')).toBeTruthy();
+  });
+
+  it('動画の上の ← → は窓を送らない（動画のシークに譲る）', async () => {
+    renderAll([CLIP, FIRST]);
+    fireEvent.click(await screen.findByRole('button', { name: 'clip.webm を再生' }));
+    const dialog = await screen.findByRole('dialog');
+    const video = await within(dialog).findByLabelText('clip.webm');
+
+    fireEvent.keyDown(video, { key: 'ArrowRight' });
+    expect(within(dialog).getByText('1 / 2')).toBeTruthy();
+    expect(within(dialog).getByLabelText('clip.webm')).toBe(video);
+  });
+
+  it('動画から離れたら、その動画の URL を解放する', async () => {
+    renderAll([CLIP, FIRST]);
+    fireEvent.click(await screen.findByRole('button', { name: 'clip.webm を再生' }));
+    const dialog = await screen.findByRole('dialog');
+    const src = (await within(dialog).findByLabelText('clip.webm')).getAttribute('src');
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '次の添付' }));
+    expect(revokeObjectURL).toHaveBeenCalledWith(src);
+  });
+
+  it('ブラウザがその場で再生できない動画（mov）は、今までどおりダウンロードにする', async () => {
+    renderAll([media('vid-2', 'clip.mov', 'video/quicktime')]);
+
+    expect(await screen.findByRole('button', { name: 'clip.mov をダウンロード' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'clip.mov を再生' })).toBeNull();
   });
 });
 
