@@ -12,6 +12,7 @@ import { describeAttachmentFailure } from '~/lib/error-text';
 import { saveBlob } from '~/lib/save-blob';
 import { useAttachmentObjectUrl } from '~/lib/use-attachment-object-url';
 import type { AttachmentObjectUrl } from '~/lib/use-attachment-object-url';
+import { useFirstVisible } from '~/lib/use-first-visible';
 
 type Media = MessageAttachment & { video?: boolean };
 
@@ -40,9 +41,9 @@ export default function MessageAttachments({
   // 閉じたら押した縮小表示へフォーカスを戻す: 窓を DialogTrigger なしで開くので、Radix は戻し先を知らないため
   const opener = useRef<HTMLElement>(null);
   // 縮小表示が取った中身を窓でも使う: 窓で取り直すと同じ中身をもう1回落とすため
-  const [images, setImages] = useState<Record<string, AttachmentObjectUrl>>({});
-  const onImage = useCallback(
-    (id: string, state: AttachmentObjectUrl) => setImages((all) => ({ ...all, [id]: state })),
+  const [loaded, setLoaded] = useState<Record<string, AttachmentObjectUrl>>({});
+  const onLoaded = useCallback(
+    (id: string, state: AttachmentObjectUrl) => setLoaded((all) => ({ ...all, [id]: state })),
     [],
   );
 
@@ -61,22 +62,9 @@ export default function MessageAttachments({
               {at < 0 ? (
                 <FileAttachment attachment={attachment} />
               ) : media[at]?.video === true ? (
-                <button
-                  type="button"
-                  aria-label={`${attachment.name} を再生`}
-                  onClick={show}
-                  className={`${RING} flex h-24 min-w-32 flex-col items-center justify-center gap-1 border border-border bg-card px-3 text-xs`}
-                >
-                  <span aria-hidden className="text-xl">
-                    ▶
-                  </span>
-                  <span className="max-w-full truncate">{attachment.name}</span>
-                  <span className="text-muted-foreground" data-numeric>
-                    {formatBytes(attachment.size)}
-                  </span>
-                </button>
+                <VideoAttachment attachment={attachment} onState={onLoaded} onOpen={show} />
               ) : (
-                <ImageAttachment attachment={attachment} onState={onImage} onOpen={show} />
+                <ImageAttachment attachment={attachment} onState={onLoaded} onOpen={show} />
               )}
             </li>
           );
@@ -89,7 +77,7 @@ export default function MessageAttachments({
           open={open}
           onOpenChange={setOpen}
           onIndexChange={setIndex}
-          images={images}
+          loaded={loaded}
           opener={opener}
         />
       )}
@@ -160,7 +148,7 @@ function MediaViewer({
   open,
   onOpenChange,
   onIndexChange,
-  images,
+  loaded,
   opener,
 }: {
   media: readonly Media[];
@@ -168,7 +156,7 @@ function MediaViewer({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onIndexChange: (index: number) => void;
-  images: Record<string, AttachmentObjectUrl>;
+  loaded: Record<string, AttachmentObjectUrl>;
   opener: RefObject<HTMLElement | null>;
 }) {
   const content = useRef<HTMLDivElement>(null);
@@ -189,11 +177,11 @@ function MediaViewer({
         ref={content}
         aria-describedby={undefined}
         onKeyDown={onKeyDown}
-        // 最初のフォーカスを窓そのものへ置く: 既定だと先頭の動画へ入り、← → が動画のシークに取られるため
         onCloseAutoFocus={(event) => {
           event.preventDefault();
           opener.current?.focus();
         }}
+        // 最初のフォーカスを窓そのものへ置く: 既定だと先頭の動画へ入り、← → が動画のシークに取られるため
         onOpenAutoFocus={(event) => {
           event.preventDefault();
           content.current?.focus();
@@ -203,9 +191,9 @@ function MediaViewer({
       >
         <DialogTitle className="sr-only">{current.name}</DialogTitle>
         {current.video === true ? (
-          <VideoSlide key={current.id} attachment={current} />
+          <VideoSlide key={current.id} attachment={current} loaded={loaded[current.id]} />
         ) : (
-          <Slide attachment={current} state={images[current.id]} />
+          <Slide attachment={current} state={loaded[current.id]} />
         )}
         {count > 1 && (
           <div className="flex items-center justify-center gap-3 text-xs">
@@ -225,9 +213,72 @@ function MediaViewer({
   );
 }
 
-// 動画は窓で開いたときに初めて取る: 縮小表示のために大きな中身を先に落とさないため
-function VideoSlide({ attachment }: { attachment: Media }) {
-  return <Slide attachment={attachment} state={useAttachmentObjectUrl(attachment.id)} />;
+// 一覧のサムネが取った中身があればそれを使い、無いとき（大きい・まだ見えていない・失敗した）だけ窓で取る
+function VideoSlide({ attachment, loaded }: { attachment: Media; loaded: AttachmentObjectUrl }) {
+  const reuse = loaded !== undefined && 'url' in loaded;
+  const own = useAttachmentObjectUrl(attachment.id, !reuse);
+  return <Slide attachment={attachment} state={reuse ? loaded : own} />;
+}
+
+// 5 MiB を超える動画はサムネのために取らない: 一覧を開いただけで大きな中身を落とさないため
+const VIDEO_THUMBNAIL_MAX_BYTES = 5 * 1024 * 1024;
+
+function VideoAttachment({
+  attachment,
+  onState,
+  onOpen,
+}: {
+  attachment: MessageAttachment;
+  onState: (id: string, state: AttachmentObjectUrl) => void;
+  onOpen: (event: MouseEvent<HTMLElement>) => void;
+}) {
+  const small = attachment.size <= VIDEO_THUMBNAIL_MAX_BYTES;
+  const [ref, visible] = useFirstVisible<HTMLButtonElement>(small);
+  const state = useAttachmentObjectUrl(attachment.id, small && visible);
+  const [failedUrl, setFailedUrl] = useState<string>();
+  useEffect(() => onState(attachment.id, state), [attachment.id, onState, state]);
+  // 取れるまで・取れなかったとき・最初のフレームを出せなかったときは、名前と大きさのタイルにする
+  const url = state !== undefined && 'url' in state && state.url !== failedUrl ? state.url : '';
+
+  return (
+    <button
+      ref={ref}
+      type="button"
+      title={`${attachment.name}（${formatBytes(attachment.size)}）`}
+      aria-label={`${attachment.name} を再生`}
+      onClick={onOpen}
+      className={`${RING} relative flex min-h-24 min-w-32 flex-col items-center justify-center gap-1 border border-border bg-card text-xs`}
+    >
+      {url === '' ? (
+        <>
+          <span aria-hidden className="text-xl">
+            ▶
+          </span>
+          <span className="max-w-full truncate px-3">{attachment.name}</span>
+          <span className="text-muted-foreground" data-numeric>
+            {formatBytes(attachment.size)}
+          </span>
+        </>
+      ) : (
+        <>
+          <video
+            src={url}
+            preload="metadata"
+            muted
+            playsInline
+            onError={() => setFailedUrl(url)}
+            className="max-h-48 max-w-full rounded-md object-contain"
+          />
+          <span
+            aria-hidden
+            className="absolute flex size-10 items-center justify-center rounded-full bg-black/60 pl-0.5 text-white"
+          >
+            ▶
+          </span>
+        </>
+      )}
+    </button>
+  );
 }
 
 function Slide({ attachment, state }: { attachment: Media; state: AttachmentObjectUrl }) {
