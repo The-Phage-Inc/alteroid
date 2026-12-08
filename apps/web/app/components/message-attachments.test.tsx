@@ -175,7 +175,9 @@ describe('画像と動画を窓で開いて送る', () => {
   const fetchesOf = (id: string) => fetched.filter((url) => url.endsWith(`/attachments/${id}`));
   const shown = (dialog: HTMLElement) =>
     within(dialog).queryByRole('img')?.getAttribute('alt') ??
-    within(dialog).getByLabelText(/\.webm$/).getAttribute('aria-label');
+    within(dialog)
+      .getByLabelText(/\.webm$/)
+      .getAttribute('aria-label');
 
   async function open(name: string) {
     fireEvent.click(await screen.findByRole('button', { name }));
@@ -270,6 +272,19 @@ describe('画像と動画を窓で開いて送る', () => {
     fireEvent.keyDown(video, { key: 'ArrowRight' });
     expect(within(dialog).getByText('1 / 2')).toBeTruthy();
     expect(within(dialog).getByLabelText('clip.webm')).toBe(video);
+  });
+
+  it('閉じたら、開くときに押した縮小表示へフォーカスを戻す（送った後でも）', async () => {
+    renderAll([FIRST, CLIP]);
+    const tile = await screen.findByRole('button', { name: 'clip.webm を再生' });
+    fireEvent.click(tile);
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: '次の添付' }));
+
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    // Radix は閉じた後のフォーカスを setTimeout で戻すので、戻るまで待つ
+    await vi.waitFor(() => expect(document.activeElement).toBe(tile));
   });
 
   it('動画から離れたら、その動画の URL を解放する', async () => {

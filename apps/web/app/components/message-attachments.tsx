@@ -1,5 +1,6 @@
+import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { KeyboardEvent } from 'react';
+import type { KeyboardEvent, MouseEvent, RefObject } from 'react';
 
 import { fetchAttachment, useApi } from '@alteroid/swr';
 import { formatBytes, isPlayableVideo, isPreviewableImage } from '@alteroid/logic';
@@ -36,6 +37,8 @@ export default function MessageAttachments({
   }
   const [open, setOpen] = useState(false);
   const [index, setIndex] = useState(0);
+  // 閉じたら押した縮小表示へフォーカスを戻す: 窓を DialogTrigger なしで開くので、Radix は戻し先を知らないため
+  const opener = useRef<HTMLElement>(null);
   // 縮小表示が取った中身を窓でも使う: 窓で取り直すと同じ中身をもう1回落とすため
   const [images, setImages] = useState<Record<string, AttachmentObjectUrl>>({});
   const onImage = useCallback(
@@ -48,7 +51,8 @@ export default function MessageAttachments({
       <ul aria-label="添付" className="flex max-w-full min-w-0 flex-wrap gap-2 sm:max-w-[46rem]">
         {attachments.map((attachment) => {
           const at = media.findIndex((item) => item.id === attachment.id);
-          const show = () => {
+          const show = (event: MouseEvent<HTMLElement>) => {
+            opener.current = event.currentTarget;
             setIndex(at);
             setOpen(true);
           };
@@ -86,6 +90,7 @@ export default function MessageAttachments({
           onOpenChange={setOpen}
           onIndexChange={setIndex}
           images={images}
+          opener={opener}
         />
       )}
     </>
@@ -122,7 +127,7 @@ function ImageAttachment({
 }: {
   attachment: MessageAttachment;
   onState: (id: string, state: AttachmentObjectUrl) => void;
-  onOpen: () => void;
+  onOpen: (event: MouseEvent<HTMLElement>) => void;
 }) {
   const state = useAttachmentObjectUrl(attachment.id);
   // boolean にしない: 添付の再取得で blob: が替わったときに、effect で戻す手間を避けるため
@@ -156,6 +161,7 @@ function MediaViewer({
   onOpenChange,
   onIndexChange,
   images,
+  opener,
 }: {
   media: readonly Media[];
   index: number;
@@ -163,6 +169,7 @@ function MediaViewer({
   onOpenChange: (open: boolean) => void;
   onIndexChange: (index: number) => void;
   images: Record<string, AttachmentObjectUrl>;
+  opener: RefObject<HTMLElement | null>;
 }) {
   const content = useRef<HTMLDivElement>(null);
   const current = media[index] as Media;
@@ -183,11 +190,16 @@ function MediaViewer({
         aria-describedby={undefined}
         onKeyDown={onKeyDown}
         // 最初のフォーカスを窓そのものへ置く: 既定だと先頭の動画へ入り、← → が動画のシークに取られるため
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          opener.current?.focus();
+        }}
         onOpenAutoFocus={(event) => {
           event.preventDefault();
           content.current?.focus();
         }}
-        className="w-fit max-w-[calc(100%-2rem)] sm:max-w-[min(96vw,64rem)]"
+        // 上を空ける: 閉じるボタン（右上の絶対配置）が画像・動画の隅に重なり、動画では操作の上に乗るため
+        className="w-fit max-w-[calc(100%-2rem)] pt-10 sm:max-w-[min(96vw,64rem)]"
       >
         <DialogTitle className="sr-only">{current.name}</DialogTitle>
         {current.video === true ? (
@@ -198,13 +210,13 @@ function MediaViewer({
         {count > 1 && (
           <div className="flex items-center justify-center gap-3 text-xs">
             <Button size="sm" variant="ghost" aria-label="前の添付" onClick={() => move(-1)}>
-              ‹
+              <ChevronLeft className="size-4" aria-hidden />
             </Button>
             <span data-numeric>
               {index + 1} / {count}
             </span>
             <Button size="sm" variant="ghost" aria-label="次の添付" onClick={() => move(1)}>
-              ›
+              <ChevronRight className="size-4" aria-hidden />
             </Button>
           </div>
         )}
