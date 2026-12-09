@@ -54,6 +54,8 @@ export class PgConversationArchiveStore implements ConversationArchiveStore {
   }
 
   async unarchive(conversationId: string): Promise<void> {
+    // NUL を含む鍵は書けない（`archive` が断る）ので、消すものも無い。DB へ渡すとエラーになるため、ここで返す
+    if (conversationId.includes('\u0000')) return;
     await this.#db
       .delete(conversationArchive)
       .where(eq(conversationArchive.conversationId, conversationId));

@@ -94,6 +94,8 @@ export async function verifyConversationArchiveStoreContract(
     () => store.archive('c-\u0000-nul', { id: 'row-nul', at: '2026-10-01T00:05:00.000Z' }),
     'c-',
   );
+  // 解除は NUL を含む鍵でも断らず成功する（書けない鍵なので、消すものが無いだけ）
+  await store.unarchive('c-\u0000-nul');
   const afterNul = await store.read();
   if (JSON.stringify(afterNul) !== JSON.stringify(beforeNul)) {
     fail('NULで断ったのに何かを書いた');

@@ -647,7 +647,7 @@ export interface ConversationArchiveStore {
     conversationId: string,
     through: ConversationArchiveThrough,
   ): Promise<ConversationArchiveRecord>;
-  /** 会話の記録を消す。記録が無くても成功する。記録が読めないときは何も書き換えない（どれも既にアーカイブ済みではない）。 */
+  /** 会話の記録を消す。記録が無くても（NUL を含む鍵でも）成功する。記録が読めないときは何も書き換えない（どれも既にアーカイブ済みではない）。 */
   unarchive(conversationId: string): Promise<void>;
 }
 
