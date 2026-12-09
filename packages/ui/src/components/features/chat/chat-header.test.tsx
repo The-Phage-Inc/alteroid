@@ -22,12 +22,7 @@ describe('ChatHeader: アーカイブ', () => {
     const onArchive = vi.fn();
     const onUnarchive = vi.fn();
     render(
-      <ChatHeader
-        conversationId="c1"
-        archived
-        onArchive={onArchive}
-        onUnarchive={onUnarchive}
-      />,
+      <ChatHeader conversationId="c1" archived onArchive={onArchive} onUnarchive={onUnarchive} />,
     );
 
     expect(screen.queryByRole('button', { name: 'アーカイブ' })).toBeNull();
@@ -55,12 +50,7 @@ describe('ChatHeader: アーカイブ', () => {
 
   it('「会話を終える」と「会話を削除」の間に並ぶ', () => {
     const { container } = render(
-      <ChatHeader
-        conversationId="c1"
-        onEnd={() => {}}
-        onArchive={() => {}}
-        onDelete={() => {}}
-      />,
+      <ChatHeader conversationId="c1" onEnd={() => {}} onArchive={() => {}} onDelete={() => {}} />,
     );
     const labels = Array.from(container.querySelectorAll('header button[aria-label]')).map((el) =>
       el.getAttribute('aria-label'),
