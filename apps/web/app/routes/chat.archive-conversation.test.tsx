@@ -216,7 +216,7 @@ describe('ヘッダーの「アーカイブ」', () => {
 });
 
 describe('アーカイブ済みの会話へ新しい発言が来たとき', () => {
-  it('自分が送ると、詳細と一覧が取り直され、ヘッダーが「アーカイブ」に戻り、一覧にも戻る', async () => {
+  it('自分が送ると、詳細が取り直され、ヘッダーが「アーカイブ」に戻り、一覧にも戻る', async () => {
     const daemon = fakeDaemon([OPEN]);
     renderChat(`/chat/${OPEN}`);
     await screen.findByRole('button', { name: 'アーカイブを解除' });
@@ -235,10 +235,10 @@ describe('アーカイブ済みの会話へ新しい発言が来たとき', () =
     ).length;
     expect(detailFetchesAfter).toBeGreaterThan(detailFetchesBefore);
     await waitFor(() => {
-      const rows = within(screen.getByRole('list', { name: '会話' }))
-        .getAllByRole('listitem')
-        .map((row) => row.textContent ?? '');
-      expect(rows.some((text) => text.includes(OPEN))).toBe(true);
+      const hrefs = within(screen.getByRole('list', { name: '会話' }))
+        .getAllByRole('link')
+        .map((link) => link.getAttribute('href'));
+      expect(hrefs).toContain(`/chat/${OPEN}`);
     });
   });
 
