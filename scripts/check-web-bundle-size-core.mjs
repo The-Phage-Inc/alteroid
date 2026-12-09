@@ -9,7 +9,8 @@ export const SINGLE_CHUNK_MAX_BYTES = 262_144;
 // 上げ幅は、上げる前に main が持っていた余白（約 20 KB）を保つ幅にした。
 // 2026-11-16、アクセストークンの発行画面（オーナーの依頼）で +約13 KB。画面は削らず +8 KiB（1_327_104 → 1_335_296）。
 // 2026-12-08、発言の添付の画像・動画を1つの窓で送る（依頼者の決定）で +約3 KB。機能は削らず +4 KiB（1_335_296 → 1_339_392）。
-export const TOTAL_MAX_BYTES = 1_339_392;
+// 2026-12-09、会話のアーカイブ（Web UI。lucide の Archive / ArchiveRestore のアイコン・ヘッダーのボタン・一覧の切り替えと解除・新しい発言での取り直し）で +約2.6 KB 超過（実測 1,341,985 B）。機能は削らず +4 KiB（1_339_392 → 1_343_488）。
+export const TOTAL_MAX_BYTES = 1_343_488;
 
 export function judgeBundleSize(files) {
   const sorted = [...files].sort((a, b) => b.bytes - a.bytes);
