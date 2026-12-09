@@ -124,6 +124,10 @@ export function useRecordOwnMessage() {
               },
         { revalidate: false },
       );
+      // 上の書き換えは「一覧に出る・アーカイブ済みから外れる」という推測で、サーバの値（アーカイブ済みの判定は最新行 id の一致）が正本: 新しい発言が積まれるとサーバ側でアーカイブが外れるので、
+      // 開いている会話の詳細（ヘッダーの archived）と一覧を取り直す。推測だけだと、アーカイブ済みの会話へ送ってもヘッダーが「アーカイブを解除」のまま残る
+      void mutate((key) => isConversationKeyOf(key, conversationId));
+      void mutate((key) => isKeyOfType(key, 'conversations'));
     },
     [mutate],
   );
