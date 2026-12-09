@@ -381,7 +381,10 @@ export function conversationsRoutes(ctx: AppContext) {
             'クローンからの発言・失敗の知らせでも）自動で解除され、一覧へ戻る。**冪等** — 何度呼んでも同じ。' +
             '会話が無い（削除済みを含む）ときは 404。',
           responses: {
-            200: jsonResponse('アーカイブした（すでにアーカイブ済みでも同じ）。', conversationArchiveResponseSchema),
+            200: jsonResponse(
+              'アーカイブした（すでにアーカイブ済みでも同じ）。',
+              conversationArchiveResponseSchema,
+            ),
             404: errorResponse(
               'その会話は無い（削除済みを含む。`code: conversation_not_found`）。前方一致では引かない。',
             ),
@@ -398,7 +401,9 @@ export function conversationsRoutes(ctx: AppContext) {
             conversationId: id,
           });
           // 畳まれた発言も含めた末尾が最新: 一覧の `headOf`（窓の先頭の行）と同じ「日誌の順序の最新」
-          const latest = conversationMessages(window.entries, id, { includeSuperseded: true }).at(-1);
+          const latest = conversationMessages(window.entries, id, { includeSuperseded: true }).at(
+            -1,
+          );
           if (latest === undefined) {
             const lookup = await lookupConversation(stores.journal, id);
             if (!lookup.found) {
@@ -411,7 +416,9 @@ export function conversationsRoutes(ctx: AppContext) {
               );
             }
             return c.json(
-              { error: `会話 ${id} の最新の発言が読めない。**アーカイブの記録は動かしていない。**` },
+              {
+                error: `会話 ${id} の最新の発言が読めない。**アーカイブの記録は動かしていない。**`,
+              },
               409,
             );
           }
@@ -437,7 +444,10 @@ export function conversationsRoutes(ctx: AppContext) {
             '会話のアーカイブの記録を消し、一覧（`archived=exclude`）へ戻す。記録が無くても（アーカイブ済みでなくても・' +
             '会話が無くても）成功する（冪等）。会話の中身は何も変わらない。',
           responses: {
-            200: jsonResponse('解除した（もともとアーカイブ済みでなくても同じ）。', conversationUnarchiveResponseSchema),
+            200: jsonResponse(
+              '解除した（もともとアーカイブ済みでなくても同じ）。',
+              conversationUnarchiveResponseSchema,
+            ),
           },
         }),
         async (c) => {

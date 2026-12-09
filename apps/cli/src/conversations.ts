@@ -82,7 +82,8 @@ export async function conversationsListCommand(
   const page = await response.json();
   // `renderConversationsList` は改行で終わらずに返す（`mutate-selftest.mjs` が固定している）ので、ここで足す。
   const unreadLine = await fetchUnreadTotalLine(client);
-  const hints = options.archived === true ? ARCHIVED_CONVERSATIONS_LIST_HINTS : CONVERSATIONS_LIST_HINTS;
+  const hints =
+    options.archived === true ? ARCHIVED_CONVERSATIONS_LIST_HINTS : CONVERSATIONS_LIST_HINTS;
   stdout.write(`${unreadLine}\n${renderConversationsList(page, hints, now)}\n`);
 }
 
@@ -398,7 +399,7 @@ export async function conversationsUnarchiveCommand(id: string): Promise<void> {
   stdout.write(`アーカイブを解除しました: ${result.conversationId}\n`);
 }
 
-const DELETE_WARNING ='この会話の発言は、どの画面・クローンからも読めなくなる。元に戻せない。';
+const DELETE_WARNING = 'この会話の発言は、どの画面・クローンからも読めなくなる。元に戻せない。';
 
 /**
  * 端末でないのに `--yes` が無いときは、消さずに非0で終える: パイプの中身を答えと取り違えて消さないため。

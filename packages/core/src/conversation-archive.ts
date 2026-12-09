@@ -64,7 +64,10 @@ export function isConversationArchived(
   return view.records[conversationId]?.through.id === latestRowId;
 }
 
-export function matchesArchiveFilter(archived: boolean, filter: ConversationArchiveFilter): boolean {
+export function matchesArchiveFilter(
+  archived: boolean,
+  filter: ConversationArchiveFilter,
+): boolean {
   if (filter === 'include') return true;
   return filter === 'only' ? archived : !archived;
 }
