@@ -157,8 +157,10 @@ async function collectNewestNotArchived(
   }
 }
 
-function idLine(label: string, ids: readonly string[]): string[] {
-  return ids.length === 0 ? [] : [`${label}（${ids.length} 件）: ${ids.join(' ')}`];
+function idLine(label: string, ids: readonly string[], note?: string): string[] {
+  return ids.length === 0
+    ? []
+    : [`${label}（${ids.length} 件${note === undefined ? '' : `。${note}`}）: ${ids.join(' ')}`];
 }
 
 function renderViewUnreadable(view: ConversationArchiveView): string[] {
@@ -177,8 +179,9 @@ function renderVerdictLines(verdicts: {
 }): string[] {
   return [
     ...idLine(
-      'すでにアーカイブ済み（記録は書き直していない）',
+      'すでにアーカイブ済み',
       verdicts.already.map((v) => v.id),
+      '記録は書き直していない',
     ),
     ...(verdicts.missing.length === 0
       ? []
@@ -187,8 +190,9 @@ function renderVerdictLines(verdicts: {
           ...verdicts.missing.map((v) => `  ${v.id}: ${v.message}`),
         ]),
     ...idLine(
-      '最新の発言が読めない（形が合わない壊れた行。記録は動かしていない）',
+      '最新の発言が読めない',
       verdicts.unreadable.map((v) => v.id),
+      '形が合わない壊れた行。記録は動かしていない',
     ),
   ];
 }
