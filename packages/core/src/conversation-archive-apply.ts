@@ -1,4 +1,7 @@
-import type { ConversationArchiveRecord, ConversationArchiveThrough } from './conversation-archive.js';
+import type {
+  ConversationArchiveRecord,
+  ConversationArchiveThrough,
+} from './conversation-archive.js';
 import { conversationMessages, readConversationWindowPage } from './conversation.js';
 import { lookupConversation, type ConversationLookup } from './conversation-lookup.js';
 import type { ConversationArchiveStore, JournalStore } from './store.js';
