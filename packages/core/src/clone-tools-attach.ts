@@ -1318,6 +1318,8 @@ function describeArchiveReadNote(params: {
         ];
   }
   if (untilGiven) {
+    // 明示の include のときだけ言う: 省略した読みは印を求めていないので、注記は印を求めた呼びにだけ出す
+    if (archived !== 'include') return [];
     return [
       '（until を渡した読みではアーカイブ済みかを判定していない。[アーカイブ済み] の印は付けていない。' +
         '印や archived で絞るなら until を外すこと）',

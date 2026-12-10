@@ -502,18 +502,31 @@ describe('conversation_read — 一覧のアーカイブの印と archived', () 
     }
   });
 
-  it('until を渡して include（または省略）なら印を付けずに読み、判定していないと注記する', async () => {
+  it('until を渡して include を明示したら印を付けずに読み、判定していないと注記する', async () => {
     const stores = createMemoryStores();
     await seed(stores, ['a']);
     await archived(stores, 'a');
     const call = tools(stores);
 
-    for (const args of [{}, { archived: 'include' }]) {
-      const out = await call('conversation_read', { until: '2099-01-01T00:00:00Z', ...args });
-      expect(out).toMatch(/^a /m);
-      expect(out).not.toMatch(/^a \[アーカイブ済み\]/m);
-      expect(out).toContain('until を渡した読みではアーカイブ済みかを判定していない');
-    }
+    const out = await call('conversation_read', {
+      until: '2099-01-01T00:00:00Z',
+      archived: 'include',
+    });
+    expect(out).toMatch(/^a /m);
+    expect(out).not.toMatch(/^a \[アーカイブ済み\]/m);
+    expect(out).toContain('until を渡した読みではアーカイブ済みかを判定していない');
+  });
+
+  it('until を渡して archived を省いたら、印も注記も出さずに読む', async () => {
+    const stores = createMemoryStores();
+    await seed(stores, ['a']);
+    await archived(stores, 'a');
+    const call = tools(stores);
+
+    const out = await call('conversation_read', { until: '2099-01-01T00:00:00Z' });
+    expect(out).toMatch(/^a /m);
+    expect(out).not.toMatch(/^a \[アーカイブ済み\]/m);
+    expect(out).not.toContain('until を渡した読みではアーカイブ済みかを判定していない');
   });
 
   it('アーカイブの記録が読めないときは、注記に理由を出す', async () => {
