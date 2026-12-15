@@ -5,6 +5,7 @@ import type { ArchiveReceiver } from './archive-receiver.js';
 import type { AutoFold } from './auto-fold.js';
 import { DAEMON_RUNNER_REGISTRY_SOURCE } from './daemon-self-notice.js';
 import type { DenialRenotifier } from './denial-renotify.js';
+import { modelFamilyOf, type ModelFamily } from './token-model-scope.js';
 import {
   journalEntryShape,
   noteBackgroundFailure,
@@ -998,6 +999,8 @@ export interface ManagerPool {
    * 片方だけ名乗られたら、名乗られた側だけ持つ。
    */
   runnerReportedModels(runnerId: string): { manager?: string; worker?: string } | undefined;
+  /** 名乗った runner の manager・作業者のモデルの系列（重複なし）。鍵を借りている系列を回し手が知るために使う。 */
+  reportedModelFamilies(): ModelFamily[];
   /** 表示用。`undefined` は不明で、`[]` の「何も置かれていない」とは別。 */
   runnerReportedAnthropicRoute(runnerId: string): readonly string[] | undefined;
   /**
@@ -1279,7 +1282,12 @@ export interface ManagerTokenAssignmentPort {
   /** `container` は委譲が載る runner の id（#6642）。同じコンテナの作業には、できるかぎり同じ鍵を割り当てる（キャッシュのため）。 */
   assign(
     managerId: string,
-    hint: { prior?: string; container?: string },
+    hint: {
+      prior?: string;
+      container?: string;
+      /** 借りる側のモデルの系列。希望の段で、先頭ほど優先する。分からないときは載せない（保守側）。 */
+      models?: { tiers: readonly (readonly ModelFamily[])[] };
+    },
   ): Promise<
     { tokenId: string; generation: number; fingerprint: string; value: string } | undefined
   >;
@@ -3684,6 +3692,18 @@ class Pool implements ManagerPool {
     return this.#runnerModels.get(runnerId);
   }
 
+  /** 名乗った runner の manager・作業者のモデルの系列（重複なし）。鍵を借りている系列を回し手が知るために使う。 */
+  reportedModelFamilies(): ModelFamily[] {
+    const families = new Set<ModelFamily>();
+    for (const models of this.#runnerModels.values()) {
+      for (const model of [models.manager, models.worker]) {
+        const family = modelFamilyOf(model);
+        if (family !== undefined) families.add(family);
+      }
+    }
+    return [...families];
+  }
+
   runnerReportedAnthropicRoute(runnerId: string): readonly string[] | undefined {
     return this.#runnerAnthropicRoutes.get(runnerId);
   }
@@ -5901,9 +5921,21 @@ class Pool implements ManagerPool {
     if (port === undefined) return undefined;
     let assigned: Awaited<ReturnType<ManagerTokenAssignmentPort['assign']>>;
     try {
+      // manager のモデルでも作業者のモデルでも使える鍵を先に、無ければ manager のモデルで使える鍵を配る（manager は止めない）。
+      // runner が名乗っていない・系列が分からないときは載せない
+      const reported = container === undefined ? undefined : this.runnerReportedModels(container);
+      const managerFamily = modelFamilyOf(reported?.manager);
+      const workerFamily = modelFamilyOf(reported?.worker);
+      const tiers =
+        managerFamily === undefined
+          ? undefined
+          : workerFamily === undefined || workerFamily === managerFamily
+            ? [[managerFamily]]
+            : [[managerFamily, workerFamily], [managerFamily]];
       assigned = await port.assign(record.job.id, {
         ...(prior === undefined ? {} : { prior }),
         ...(container === undefined ? {} : { container }),
+        ...(tiers === undefined ? {} : { models: { tiers } }),
       });
     } catch (error) {
       noteDroppedRecord('委譲への鍵の割り当て', record.job.id, error);
