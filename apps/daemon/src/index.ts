@@ -982,6 +982,11 @@ export async function main(): Promise<void> {
     journal: stores.journal,
     config: journalRetentionConfig,
     signal: journalRetentionAbort.signal,
+    // 退避・委譲の生ログの保持。日誌の保持と同じ走行・同じ mode（off なら走らない）
+    records: {
+      ports: { stores, managers: clone.managers },
+      days: journalRetentionConfig.recordDays,
+    },
   });
 
   const sessionEntryKindBackfill = startSessionEntryKindBackfill({
@@ -1394,6 +1399,7 @@ export async function main(): Promise<void> {
     tokenTry: manualTokenTry,
     tokenLoads: () => tokenLoadBook.snapshot(),
     clearSessionLog: storage.clearSessionLog,
+    vacuumFull: storage.vacuumFull,
     attachmentCopiesDir: attachmentCopiesDir(paths.root),
     attachmentLimits: storage.attachmentLimits,
   });

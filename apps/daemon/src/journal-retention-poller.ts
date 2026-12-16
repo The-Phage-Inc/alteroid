@@ -15,6 +15,14 @@ import {
 
 import type { JournalRetentionConfig } from './journal-retention-config.js';
 import { startPeriodicRun } from './periodic-runner.js';
+import {
+  executeRecordRetention,
+  planRecordRetention,
+  recordsOfPlan,
+  type RecordRetentionPlan,
+  type RecordRetentionRecords,
+  type RecordRetentionSettings,
+} from './record-retention.js';
 
 // 起きる刻み。走るかどうかは日誌の最新の `journal_retention` の行から毎回引く（表を足さない）ので、再起動をまたいでも二重に走らない。
 export const JOURNAL_RETENTION_TICK_MS = 10 * 60_000;
@@ -26,6 +34,8 @@ export const JOURNAL_RETENTION_BATCH_ROWS = 5_000;
 export const JOURNAL_RETENTION_BATCH_PAUSE_MS = 200;
 /** 1回の走行の時間の上限。残りは翌日に回す。 */
 export const JOURNAL_RETENTION_TIME_BUDGET_MS = 10 * 60_000;
+/** 退避・生ログの掃除の時間の上限。日誌の区分と同じ長さを別に持つ（区分が使い切っても records は進む）。 */
+export const RECORD_RETENTION_TIME_BUDGET_MS = 10 * 60_000;
 
 const DAY_MS = 24 * 60 * 60_000;
 // 前回の plan を探すために読む行数。1日に plan と done の2行なので、約20日分
@@ -48,6 +58,10 @@ export interface JournalRetentionRunOptions {
   readonly batchRows?: number;
   readonly batchPauseMs?: number;
   readonly statsCap?: number;
+  /** 退避・委譲の生ログの保持。日誌の区分の後に、同じ走行・同じ mode で処理する。無ければ走らせない */
+  readonly records?: RecordRetentionSettings;
+  /** 退避・生ログの時間の上限（日誌の区分の `timeBudgetMs` とは別枠） */
+  readonly recordsTimeBudgetMs?: number;
 }
 
 export interface JournalRetentionRunResult {
@@ -136,6 +150,7 @@ export async function runJournalRetentionOnce(
   const now = options.now ?? (() => new Date());
   const sleep = options.sleep ?? sleepAbortable;
   const timeBudgetMs = options.timeBudgetMs ?? JOURNAL_RETENTION_TIME_BUDGET_MS;
+  const recordsTimeBudgetMs = options.recordsTimeBudgetMs ?? RECORD_RETENTION_TIME_BUDGET_MS;
   const batchRows = options.batchRows ?? JOURNAL_RETENTION_BATCH_ROWS;
   const batchPauseMs = options.batchPauseMs ?? JOURNAL_RETENTION_BATCH_PAUSE_MS;
   const statsCap = options.statsCap ?? JOURNAL_RETENTION_STATS_CAP;
@@ -172,12 +187,32 @@ export async function runJournalRetentionOnce(
   let stoppedBy: 'max_rows' | 'time_budget' | undefined;
   let error: string | undefined;
   let totalDeleted = 0;
+  const recordSettings = options.records;
+  let recordPlan: RecordRetentionPlan | undefined;
+  let records: RecordRetentionRecords | undefined;
+  const addError = (message: string): void => {
+    error = error === undefined ? message : `${error}／${message}`;
+  };
+  // 退避と生ログの plan は読むだけ。失敗しても日誌の区分の掃除は止めない（独立した掃除で、翌日にやり直せる）
+  const planRecords = async (): Promise<RecordRetentionPlan | undefined> => {
+    if (recordSettings === undefined) return undefined;
+    try {
+      return await planRecordRetention(recordSettings, new Date(startMs));
+    } catch (cause) {
+      addError(`退避・生ログの対象を決められなかった: ${reasonOf(cause)}`);
+      return undefined;
+    }
+  };
 
   try {
     if (mode === 'dry') {
       for (const cls of JOURNAL_RETENTION_CLASSES) {
         if (days[cls] === 0) results.set(cls, skippedResult(cls, beforeOf(cls)));
         else await restat(cls);
+      }
+      recordPlan = await planRecords();
+      if (recordSettings !== undefined && recordPlan !== undefined) {
+        records = recordsOfPlan(recordSettings, recordPlan);
       }
     } else {
       // 上限は区分ごとに按分する: 先頭の区分（計測）が上限を使い切ると、行数の大半を占める tool_use がいつまでも消えないため。
@@ -217,6 +252,10 @@ export async function runJournalRetentionOnce(
         planEntry.toolUseCounts = counted.toolUseCounts;
         if (counted.overflow > 0) planEntry.toolUseCountsOverflow = counted.overflow;
       }
+      recordPlan = await planRecords();
+      if (recordSettings !== undefined && recordPlan !== undefined) {
+        planEntry.records = recordsOfPlan(recordSettings, recordPlan);
+      }
       // 消す前に書く: 先に消すと、途中で落ちたとき「消したのに件数のまとめが無い」行ができる
       await journal.append(planEntry);
 
@@ -249,9 +288,29 @@ export async function runJournalRetentionOnce(
       if (stoppedBy === undefined && orderedResults().some((item) => !item.complete)) {
         stoppedBy = 'max_rows';
       }
+
+      // 日誌の区分の後に、退避・生ログを消す。日誌の掃除が落ちた・止められた回は走らせない（残りは次の回）
+      if (recordSettings !== undefined && recordPlan !== undefined && error === undefined) {
+        // 日誌の区分とは別枠の時間: 区分が時間を使い切った日でも、退避・生ログは自分の枠で進む
+        const recordsStartMs = now().getTime();
+        const execution = await executeRecordRetention(recordSettings, recordPlan, {
+          now,
+          stop: () => {
+            if (signal?.aborted === true) return 'aborted';
+            if (now().getTime() - recordsStartMs >= recordsTimeBudgetMs) return 'time_budget';
+            return undefined;
+          },
+        });
+        records = execution.records;
+        if (execution.error !== undefined) addError(execution.error);
+        if (execution.stoppedBy !== undefined) stoppedBy = execution.stoppedBy;
+        else if (execution.deferred) stoppedBy ??= 'max_rows';
+      } else if (recordSettings !== undefined && recordPlan !== undefined) {
+        records = recordsOfPlan(recordSettings, recordPlan);
+      }
     }
   } catch (cause) {
-    error = reasonOf(cause);
+    addError(reasonOf(cause));
   }
 
   const done: RetentionInput = {
@@ -259,6 +318,7 @@ export async function runJournalRetentionOnce(
     mode,
     phase: 'done',
     classes: orderedResults(),
+    ...(records === undefined ? {} : { records }),
     ...(stoppedBy === undefined ? {} : { stoppedBy }),
     ...(error === undefined ? {} : { error }),
   };

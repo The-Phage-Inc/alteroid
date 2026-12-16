@@ -281,7 +281,22 @@ export {
   journalRetentionClassLabel,
   summarizeJournalRetention,
 } from './journal-retention-format.js';
-export type { JournalRetentionReadoutLike } from './journal-retention-format.js';
+export type {
+  JournalRetentionReadoutLike,
+  RetentionRecordKindLike,
+} from './journal-retention-format.js';
+export {
+  DEFAULT_ARCHIVE_RETENTION_DAYS,
+  DEFAULT_SESSION_RETENTION_DAYS,
+  RECORD_RETENTION_EXCLUSION_LABELS,
+  describeRecordExclusions,
+  sessionPurgedSendDetail,
+} from './record-retention.js';
+export type {
+  RecordRetentionExclusion,
+  RetentionCheck,
+  SessionPurgeMark,
+} from './record-retention.js';
 /** 設定・区分ごとの最後の走行・次の走行を1つにまとめた読み出し（GET /journal/retention の中身）。 */
 export {
   buildJournalRetentionReadout,
@@ -1101,3 +1116,16 @@ export {
   RUNNER_KEEP_ALIVE_TIMEOUT_MS,
   applyRunnerKeepAlive,
 } from './runner-keep-alive.js';
+export {
+  VACUUM_FULL_TABLES,
+  describeVacuumFullOutcome,
+  describeVacuumFullResult,
+  parseVacuumFullMark,
+  type VacuumFullControl,
+  type VacuumFullMark,
+  type VacuumFullResult,
+  type VacuumFullSkipReason,
+  type VacuumFullState,
+  type VacuumFullTable,
+  type VacuumFullTableOutcome,
+} from './vacuum-full.js';
