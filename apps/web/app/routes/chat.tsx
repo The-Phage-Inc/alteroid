@@ -19,8 +19,10 @@ import {
   EMPTY_QUESTIONS_DRAFT,
 } from '@alteroid/ui';
 import {
+  useArchiveConversation,
   useDeleteConversation,
   useEndConversation,
+  useUnarchiveConversation,
   useInterruptClone,
   useRecordOwnMessage,
   useConversation,
@@ -109,6 +111,7 @@ import {
   DRAFT_SAVE_DELAY_MS,
   useChatAttachmentHolding,
   useChatConversationApprovals,
+  useArchiveConversationAction,
   useChatDraftAutosave,
   useEndConversationAction,
   useFocusIntentReturn,
@@ -248,6 +251,8 @@ export function ChatPane({
   const navigate = useNavigate();
   const endConversation = useEndConversation();
   const deleteConversation = useDeleteConversation();
+  const archiveConversation = useArchiveConversation();
+  const unarchiveConversation = useUnarchiveConversation();
   const recordOwnMessage = useRecordOwnMessage();
   const interruptClone = useInterruptClone();
 
@@ -1969,6 +1974,19 @@ export function ChatPane({
     visibleEndNotice,
   } = useEndConversationAction({ shownId, endConversation, navigate, focusIntentRef, shownIdRef });
 
+  const {
+    handleArchive,
+    handleUnarchive,
+    visibleArchiving,
+    visibleArchiveFailure,
+    visibleArchiveNotice,
+  } = useArchiveConversationAction({
+    shownId,
+    archivedOnServer: history.data?.archived,
+    archiveConversation,
+    unarchiveConversation,
+  });
+
   const handleDeleteConversation = useCallback(
     async (pressedConversationId: string) => {
       setDeletingConversation({ conversationId: pressedConversationId });
@@ -2072,7 +2090,11 @@ export function ChatPane({
       : undefined;
 
   const shownFailure =
-    visibleFailure ?? visibleInterruptFailure ?? visibleEndFailure ?? visibleDeleteFailure;
+    visibleFailure ??
+    visibleInterruptFailure ??
+    visibleEndFailure ??
+    visibleDeleteFailure ??
+    visibleArchiveFailure;
   const hasShownFailure = shownFailure !== undefined && shownFailure !== null;
 
   if (deleteResult !== undefined && shownId !== undefined && shownId !== deleteResult.fromId) {
@@ -2112,17 +2134,25 @@ export function ChatPane({
         ending={visibleEnding}
         onDelete={shownId === undefined ? undefined : () => void handleDeleteConversation(shownId)}
         deleting={visibleDeleting}
-        notice={visibleInterruptNotice ?? visibleEndNotice ?? visibleDeleteNotice}
+        // history.data が無い間（読み込み中）は archived を渡さない: ボタンの出し分けをサーバの値だけに頼る
+        archived={history.data?.archived === true}
+        onArchive={shownId === undefined ? undefined : () => void handleArchive(shownId)}
+        onUnarchive={shownId === undefined ? undefined : () => void handleUnarchive(shownId)}
+        archiving={visibleArchiving}
+        notice={
+          visibleInterruptNotice ?? visibleEndNotice ?? visibleDeleteNotice ?? visibleArchiveNotice
+        }
       />
 
       <div role="status" className="sr-only">
         {liveNote !== undefined && liveNote.id === shownId ? liveNote.text : ''}
       </div>
 
+      {/* relative を外さない: 本文の sr-only（画像の読み込み中・脚注の見出し。absolute）が画面全体を基準にして抜け、上へ戻って読んでいるとページ全体が縦に伸びるため */}
       <div
         ref={scrollContainerRef}
         onScroll={handleScroll}
-        className="min-h-0 flex-1 overflow-y-auto py-4 pl-[calc(1rem+var(--safe-left))] pr-[calc(1rem+var(--safe-right))] md:pl-[calc(1.5rem+var(--safe-left))] md:pr-[calc(1.5rem+var(--safe-right))]"
+        className="relative min-h-0 flex-1 overflow-y-auto py-4 pl-[calc(1rem+var(--safe-left))] pr-[calc(1rem+var(--safe-right))] md:pl-[calc(1.5rem+var(--safe-left))] md:pr-[calc(1.5rem+var(--safe-right))]"
       >
         <LeftoverDrafts leftovers={leftovers} onDiscard={discardLeftover} />
         {history.data?.reachedStart === false && (
